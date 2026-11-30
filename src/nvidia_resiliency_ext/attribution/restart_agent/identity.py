@@ -54,6 +54,11 @@ _VOLATILE_PATTERN_SOURCES = (
     r"\bbucket[=:\s_#-]*\d+\b",
     r"\b\d+(?:\.\d+)?\s*(?:b|kb|kib|mb|mib|gb|gib|tb|tib)\b",
     r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds|min|minutes)\b",
+    # How many processes the kernel took is a property of the moment, not
+    # of the failure. Consecutive cycles of the same host OOM report 153,
+    # 155, 154; keeping the count makes each one a new root, and a retry
+    # budget that matches on root never reaches its ceiling.
+    r"\b\d+(?=\s+oom_kill)",
     r"\bretry[=:\s_-]*\d+\b",
     r"\battempt[=:\s_-]*\d+\b",
     r"\bline\s+\d+\b",
