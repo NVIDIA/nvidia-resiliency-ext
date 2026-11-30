@@ -186,7 +186,12 @@ def extract_gpu(text: str) -> str | None:
 # letter-led, two-character-minimum pattern would drop - a host leading with a
 # digit, or one a single character long.
 _NODE_RE = re.compile(
-    r"\bnode[=:\s]+([a-z0-9_.-]+)" r"|(?:^|[\s\]])([A-Za-z0-9_.-]+):\d+:\d+\s+\[\d+\]",
+    r"\bnode[=:\s]+([a-z0-9_.-]+)"
+    r"|(?:^|[\s\]])([A-Za-z0-9_.-]+):\d+:\d+\s+\[\d+\]"
+    # srun names the host of a failed task without the word "node":
+    # "srun: error: node0001-T09: task 7: Out Of Memory". Without this the
+    # host-OOM row recognises the line and still reports no node.
+    r"|\berror:\s+([A-Za-z0-9_.-]+):\s+task\s+\d+:",
     re.I,
 )
 

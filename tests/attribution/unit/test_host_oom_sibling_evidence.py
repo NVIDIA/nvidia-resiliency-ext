@@ -432,3 +432,78 @@ def test_a_log_with_no_probe_evidence_reports_none(experiment):
     snapshot = LocalLogSource(cycle).snapshot()
     assert snapshot.appended_line_count == 0
     assert finalize_log_snapshot(snapshot).bundle.sibling_evidence == ()
+
+
+def test_a_record_in_the_next_cycles_grace_period_stays_with_that_cycle(experiment):
+    """Two cycles ending close together must not both claim one record.
+
+    Windows wide enough to catch a record on either side overlap when cycles
+    end seconds apart, and the earlier one wins by being checked first.
+    """
+
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    first = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    # 43 seconds later, the gap measured between two real cycles.
+    second = _cycle_log(logs, 2, mtime=BASE + CYCLE + 43)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE + 40)
+
+    assert host_oom.host_oom_evidence(first) is None
+    found = host_oom.host_oom_evidence(second)
+    assert found is not None
+
+
+def test_a_named_pipe_is_skipped_rather_than_blocked_on(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    os.mkfifo(slurm_out / f"slurm-{JOB}_59.out")
+
+    # Reaches the real output instead of blocking on the pipe.
+    found = host_oom.host_oom_evidence(cycle)
+    assert found is not None
+    assert all(f"{JOB}_59" not in line.origin for line in found.lines)
+
+
+def test_the_killed_node_reaches_the_failure_evidence(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import (
+        finalize_log_snapshot,
+    )
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+    killed = [e for e in bundle.registry_matches if e.registry_id == "host_oom_task_killed"]
+
+    assert killed, "the srun marker should be matched"
+    assert killed[0].node == "node0001-T09"
+
+
+def test_the_sibling_narrative_event_resolves(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.narrative import (
+        build_failure_narrative,
+        narrative_references_resolve,
+    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import (
+        finalize_log_snapshot,
+    )
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    finalized = finalize_log_snapshot(factory(cycle).snapshot())
+    narrative = build_failure_narrative(finalized.bundle, finalized.decision_evidence)
+
+    assert narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert narrative_references_resolve(finalized.bundle, narrative)

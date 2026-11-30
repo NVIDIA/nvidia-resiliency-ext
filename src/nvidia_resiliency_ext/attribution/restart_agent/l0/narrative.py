@@ -258,7 +258,10 @@ def _sibling_evidence_event(bundle: L0Bundle) -> dict[str, Any] | None:
             " nothing, so what this log does end with is the teardown that followed."
         ),
         line_references=lines,
-        object_references=["collection:sibling_evidence"],
+        # No object reference: the narrative reference checker resolves line
+        # numbers and named objects, and a collection name is neither, so
+        # emitting one marked every view carrying sibling evidence as having
+        # failed its integrity check.
         occurrence_count=len(appended),
         line_samples=lines,
     )

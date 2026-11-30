@@ -35,6 +35,7 @@ import datetime
 import logging
 import os
 import re
+from dataclasses import dataclass
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 
@@ -64,13 +65,8 @@ _OUTPUT_NAME_RE_TEMPLATE = r"^slurm-{job}(?:_(?P<task>\d+))?\.out$"
 #: naming for one cycle of one run.
 _CYCLE_LOG_RE = re.compile(r"^(?P<stem>.+_(?P<job>\d{4,})_date_.+)_cycle(?P<cycle>\d+)\.log$")
 
-#: slurmstepd can record the kill either side of the log's last write: ahead
-#: of it while teardown is still being logged, or just behind it once the log
-#: has stopped. Measured at 103s ahead and 19s behind on the runs this was
-#: built from.
-_GRACE_SECONDS = 120.0
-
-#: How far back to look when there is no previous cycle to bound the window.
+#: A record further than this from every cycle of the job belongs to none of
+#: them, and guessing is worse than missing it.
 _MAX_CYCLE_SPAN_SECONDS = 3600.0
 
 #: Batch outputs for these runs are kilobytes. A larger one is skipped rather
@@ -100,13 +96,42 @@ def wrapper_output_dir(log_path: str) -> str:
     return os.path.join(os.path.dirname(logs_dir), "slurm_out")
 
 
-def cycle_window(log_path: str) -> tuple[float, float] | None:
-    """The span of wall-clock time this cycle's log occupies.
+@dataclass(frozen=True)
+class CycleClaim:
+    """Which records from a job-wide sibling file belong to this cycle.
 
-    The end is when the log stopped being written. The start is when the
-    previous cycle's log stopped, since the launcher writes them one after
-    another, falling back to a bounded look-back when this is the first
-    cycle or the name does not follow the launcher's convention.
+    What places a record is the moment each cycle's log stopped being
+    written. A record goes to the cycle whose log stopped nearest to it,
+    because the two are written by the same ending: slurmstepd records the
+    kill as the step dies, sometimes a minute or two ahead of the log's last
+    teardown line, sometimes seconds behind it.
+
+    Nearest rather than a window around each cycle. A window wide enough to
+    catch a record on either side overlaps its neighbour whenever two cycles
+    end close together - 43 seconds apart on one real run - and then the
+    earlier cycle claims a record belonging to the later one. Nearest cannot
+    overlap: exactly one cycle is closest, ties going to the earlier.
+    """
+
+    #: When this cycle's log stopped being written.
+    end: float
+    #: When every cycle of this job stopped, including this one.
+    cycle_ends: tuple[float, ...]
+
+    def claims(self, when: float | None) -> bool:
+        if when is None or abs(when - self.end) > _MAX_CYCLE_SPAN_SECONDS:
+            return False
+        nearest = min(self.cycle_ends, key=lambda end: (abs(when - end), end))
+        return nearest == self.end
+
+
+def cycle_claim(log_path: str) -> CycleClaim | None:
+    """What this cycle's log can claim from the files beside it.
+
+    A sibling file covers the whole job, so anything read from one has to be
+    placed in a cycle before it can be used: a job that is OOM-killed on cycle
+    2 and dies of something else on cycle 3 must not have both cycles called
+    host OOM.
     """
 
     try:
@@ -114,7 +139,7 @@ def cycle_window(log_path: str) -> tuple[float, float] | None:
     except OSError:
         return None
 
-    start = end - _MAX_CYCLE_SPAN_SECONDS
+    ends = {end}
     match = _CYCLE_LOG_RE.match(os.path.basename(log_path))
     if match is not None:
         sibling_re = re.compile(rf"^{re.escape(match.group('stem'))}_cycle\d+\.log$")
@@ -127,13 +152,10 @@ def cycle_window(log_path: str) -> tuple[float, float] | None:
             if not sibling_re.match(name):
                 continue
             try:
-                when = os.path.getmtime(os.path.join(directory, name))
+                ends.add(os.path.getmtime(os.path.join(directory, name)))
             except OSError:
                 continue
-            # The newest sibling that finished before this one did.
-            if start < when < end:
-                start = when
-    return start, end
+    return CycleClaim(end=end, cycle_ends=tuple(sorted(ends)))
 
 
 def _job_id(log_path: str) -> str | None:
@@ -185,10 +207,9 @@ def host_oom_evidence(
     job_id = _job_id(log_path)
     if job_id is None:
         return None
-    window = cycle_window(log_path)
-    if window is None:
+    claim = cycle_claim(log_path)
+    if claim is None:
         return None
-    start, end = window
 
     out_dir = wrapper_output_dir(log_path)
     # A symlinked slurm_out, or a symlinked output inside it, would otherwise
@@ -209,21 +230,29 @@ def host_oom_evidence(
         path = os.path.join(out_dir, name)
         if allowed_root and not path_is_under_allowed_root(path, allowed_root):
             continue
+        # A named pipe in the output directory reports size zero, passes any
+        # size check, and then blocks in open or read until something writes
+        # to it. This probe runs during preparation, so a block there holds
+        # the analysis for as long as the pipe stays empty.
+        if not os.path.isfile(path):
+            logger.debug("skipping non-regular batch output: %s", path)
+            continue
         try:
-            if os.path.getsize(path) > _MAX_SCAN_BYTES:
-                logger.debug("skipping oversized batch output: %s", path)
-                continue
             with open(path, "r", errors="replace") as handle:
-                text = handle.read()
+                # Bounded on the read itself rather than on a stat that a
+                # pipe, a device, or a file still being written can under-report.
+                text = handle.read(_MAX_SCAN_BYTES + 1)
         except OSError:
+            continue
+        if len(text) > _MAX_SCAN_BYTES:
+            logger.debug("skipping oversized batch output: %s", path)
             continue
         matched = _matching_lines(text)
         if not matched:
             continue
-        when = _record_time(text, path)
         # A record that cannot be placed in time cannot be attributed to a
         # cycle, and attributing it to the wrong one is worse than missing it.
-        if when is None or not start + _GRACE_SECONDS < when <= end + _GRACE_SECONDS:
+        if not claim.claims(_record_time(text, path)):
             continue
         for number, text_line in matched:
             if len(lines) >= _MAX_LINES:
