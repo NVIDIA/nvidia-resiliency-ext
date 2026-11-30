@@ -417,6 +417,11 @@ def test_the_appended_lines_reach_the_model_whole(experiment):
     for item in appended:
         assert item["text"][:60] in shown
 
+    # Buried at the end of a quarter-million characters these went unread, so
+    # the narrative the model is told to read first announces them.
+    assert view.failure_narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert list(view.evidence_bundle)[0] == "sibling_evidence"
+
 
 def test_a_log_with_no_probe_evidence_reports_none(experiment):
     from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot

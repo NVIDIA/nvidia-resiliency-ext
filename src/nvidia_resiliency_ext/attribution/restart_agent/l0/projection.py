@@ -615,6 +615,8 @@ def _model_evidence_for_projection(
         primary_line=primary.line if primary is not None else None,
     )
     return {
+        # First in the bundle, for the same reason it leads the narrative.
+        "sibling_evidence": [dict(item) for item in bundle.sibling_evidence],
         "byte_size": bundle.byte_size,
         "line_count": bundle.line_count,
         "path_access_facts": [dict(item) for item in bundle.path_access_facts],
@@ -649,7 +651,6 @@ def _model_evidence_for_projection(
         "job_metadata": _job_metadata_for_prompt(bundle.job_metadata),
         "evidence_coverage": dict(bundle.evidence_coverage),
         "selection_summary": dict(bundle.selection_summary),
-        "sibling_evidence": [dict(item) for item in bundle.sibling_evidence],
     }
 
 
