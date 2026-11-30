@@ -595,6 +595,12 @@ class LogSnapshot:
         ).snapshot(log_path)
 
     @property
+    def appended_line_count(self) -> int:
+        """Trailing lines that came from beside the log rather than from it."""
+
+        return int(getattr(self._line_store, "appended_line_count", 0) or 0)
+
+    @property
     def line_store(self) -> _LineStore:
         """The backing store, for a caller composing a wider view over it."""
 

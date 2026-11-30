@@ -378,3 +378,52 @@ def test_l0_reads_the_appended_lines_as_a_host_oom(experiment):
         evidence.registry_id in {"host_oom_task_killed", "linux_oom_kill_confirmation"}
         for evidence in (*alone.registry_matches, *alone.cause_confirmations)
     )
+
+
+def test_the_appended_lines_reach_the_model_whole(experiment):
+    """A probe already judged these lines relevant; L0B must not re-select them.
+
+    The lines that decide these cases are often the ones no registry row
+    matches - a tally across an array, an ordering marker - so leaving them
+    to ordinary selection drops exactly the evidence that was worth fetching.
+    """
+
+    import json
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_model_facing_view
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    snapshot = factory(cycle).snapshot()
+    assert snapshot.appended_line_count == 3
+
+    finalized = finalize_log_snapshot(snapshot)
+    appended = finalized.bundle.sibling_evidence
+    assert [item["line"] for item in appended] == [
+        snapshot.line_count - 2,
+        snapshot.line_count - 1,
+        snapshot.line_count,
+    ]
+
+    view = build_l0_model_facing_view(finalized.bundle, finalized.decision_evidence)
+    shown = json.dumps(view.evidence_bundle)
+    for item in appended:
+        assert item["text"][:60] in shown
+
+
+def test_a_log_with_no_probe_evidence_reports_none(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    _, logs, _ = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+
+    snapshot = LocalLogSource(cycle).snapshot()
+    assert snapshot.appended_line_count == 0
+    assert finalize_log_snapshot(snapshot).bundle.sibling_evidence == ()

@@ -649,6 +649,7 @@ def _model_evidence_for_projection(
         "job_metadata": _job_metadata_for_prompt(bundle.job_metadata),
         "evidence_coverage": dict(bundle.evidence_coverage),
         "selection_summary": dict(bundle.selection_summary),
+        "sibling_evidence": [dict(item) for item in bundle.sibling_evidence],
     }
 
 
