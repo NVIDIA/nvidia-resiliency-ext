@@ -214,6 +214,74 @@ class InMemoryLineStore:
             yield LogLine(line=line_no, text=self._lines[line_no - 1])
 
 
+class AppendedLineStore:
+    """A source's own lines, followed by lines that came from somewhere else.
+
+    Some of what settles a run is never written to its log. The scheduler
+    records an OOM kill in its own output; the launcher records a section
+    timeout in its own. Both sit beside the log on the same filesystem, and
+    neither reaches the pipeline, so analysis runs on a log that cannot
+    explain what happened to it.
+
+    Rather than decide those cases outside the pipeline, the lines are added
+    to the end of the source view and read exactly like the log's own. They
+    arrive after everything the run wrote, which is where a single-file
+    deployment already finds them: slurmstepd writes its OOM record once the
+    ranks have stopped.
+
+    The appended lines carry their origin in their own text, because their
+    line numbers here are positions in this view and exist in no file.
+    """
+
+    def __init__(self, base: "_LineStore", appended: Sequence[str]) -> None:
+        self._base = base
+        self._appended = tuple(appended)
+
+    @property
+    def base_line_count(self) -> int:
+        """Lines that came from the source itself."""
+
+        return self._base.line_count
+
+    @property
+    def appended_line_count(self) -> int:
+        return len(self._appended)
+
+    @property
+    def line_count(self) -> int:
+        return self._base.line_count + len(self._appended)
+
+    @property
+    def storage_mode(self) -> str:
+        return f"{self._base.storage_mode}+appended"
+
+    def line(self, line: int) -> str | None:
+        base_count = self._base.line_count
+        if line <= base_count:
+            return self._base.line(line)
+        index = line - base_count - 1
+        if index >= len(self._appended):
+            return None
+        return self._appended[index]
+
+    def log_lines(
+        self,
+        *,
+        start_line: int = 1,
+        end_line: int | None = None,
+    ) -> Iterator[LogLine]:
+        base_count = self._base.line_count
+        last = self.line_count if end_line is None else min(self.line_count, end_line)
+        start = max(1, start_line)
+        if start <= base_count:
+            yield from self._base.log_lines(
+                start_line=start,
+                end_line=min(last, base_count),
+            )
+        for line_no in range(max(start, base_count + 1), last + 1):
+            yield LogLine(line=line_no, text=self._appended[line_no - base_count - 1])
+
+
 class IndexedFileLineStore:
     """Compact logical-line index over one captured local-file boundary."""
 
@@ -525,6 +593,12 @@ class LogSnapshot:
             chunk_bytes=chunk_bytes,
             read_mode=read_mode,
         ).snapshot(log_path)
+
+    @property
+    def line_store(self) -> _LineStore:
+        """The backing store, for a caller composing a wider view over it."""
+
+        return self._line_store
 
     @property
     def line_count(self) -> int:

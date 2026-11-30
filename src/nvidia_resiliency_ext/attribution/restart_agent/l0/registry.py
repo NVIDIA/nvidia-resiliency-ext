@@ -246,6 +246,16 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
+        # srun's per-task statement that the kernel took a rank. Unlike the
+        # cgroup-level confirmation below, this one names the node, so it can
+        # carry an affected entity. It is a root candidate because on these
+        # runs nothing else is: the killed process writes nothing, and the
+        # only thing the application log holds is the teardown that followed.
+        registry_id="host_oom_task_killed",
+        pattern=re.compile(r"\berror: \S+: task \d+: Out Of Memory\b", re.I),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="linux_oom_kill_confirmation",
         pattern=re.compile(
             r"\bDetected\s+\d+\s+oom_kill events\b"
@@ -389,6 +399,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
         "core dumped",
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
+    "host_oom_task_killed": ("out of memory",),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",

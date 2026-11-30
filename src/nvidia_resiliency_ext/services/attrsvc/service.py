@@ -11,7 +11,7 @@ import asyncio
 import logging
 import os
 from functools import partial
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from nvidia_resiliency_ext.attribution.coalescing import (
     CacheResult,
@@ -30,10 +30,16 @@ from nvidia_resiliency_ext.attribution.restart_agent import (
     ProgressiveL0Accumulator,
     build_restart_agent_runtime,
 )
+from nvidia_resiliency_ext.attribution.restart_agent.config import (
+    RestartAgentConfig,
+    build_log_source_factory,
+)
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
     ChunkedLogReader,
+    LogSource,
 )
 
+from . import host_oom
 from .config import PRINT_PREVIEW_MAX_BYTES, Settings
 from .restart_agent_backend import (
     LogConvergencePolicy,
@@ -41,6 +47,7 @@ from .restart_agent_backend import (
     RestartAgentServiceBackend,
 )
 from .restart_agent_config import restart_agent_config_from_settings
+from .sibling_evidence import sibling_evidence_log_source_factory
 from .slack import SlackConfig, SlackNotifier
 
 logger = logging.getLogger(__name__)
@@ -115,6 +122,35 @@ class AttributionServiceBackend(Protocol):
     async def status(self) -> dict[str, Any]: ...
 
 
+def _sibling_evidence_factory(
+    cfg: Settings,
+    restart_config: RestartAgentConfig,
+) -> Callable[[str], LogSource] | None:
+    """The log-source factory, widened to include evidence beside the log.
+
+    Returns ``None`` - meaning the ordinary factory - unless the setting is on.
+    Progressive analysis precomputes L0 from the log alone as the cycle runs,
+    and never reaches this factory, so the two are reported as exclusive
+    rather than left to look enabled while doing nothing.
+    """
+
+    if not cfg.SIBLING_EVIDENCE_ENABLED:
+        return None
+    if cfg.RESTART_AGENT_PROGRESSIVE_ENABLED and cfg.PROGRESSIVE_ANALYSIS != "off":
+        logger.warning("SIBLING_EVIDENCE_ENABLED has no effect while progressive analysis is on")
+        return None
+    allowed_root = cfg.ALLOWED_ROOT
+
+    def host_oom_probe(log_path: str) -> host_oom.SiblingEvidence | None:
+        return host_oom.probe(log_path, allowed_root=allowed_root)
+
+    logger.info("Sibling evidence: enabled (host OOM)")
+    return sibling_evidence_log_source_factory(
+        build_log_source_factory(restart_config),
+        (host_oom_probe,),
+    )
+
+
 class AttributionHttpAdapter:
     """
     HTTP adapter facade over the selected attribution implementation.
@@ -153,7 +189,10 @@ class AttributionHttpAdapter:
         )
         self._backend: AttributionServiceBackend = RestartAgentServiceBackend(
             allowed_root=cfg.ALLOWED_ROOT,
-            runtime=build_restart_agent_runtime(restart_config),
+            runtime=build_restart_agent_runtime(
+                restart_config,
+                log_source_factory=_sibling_evidence_factory(cfg, restart_config),
+            ),
             config=restart_config,
             slack_notifier=slack_notifier,
             cache_file=cfg.CACHE_FILE,
