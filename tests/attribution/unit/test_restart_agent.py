@@ -7822,6 +7822,149 @@ def test_interleaved_rank_traceback_selects_same_rank_terminal_exception(tmp_pat
     assert bundle.failure_episodes[0].start_line == 2
     assert bundle.failure_episodes[0].terminal_exception_line == len(lines)
     assert bundle.failure_episodes[0].identity_anchor_line == len(lines)
+    assert len(bundle.failure_episodes) == 1
+
+
+def test_long_ranked_traceback_fanout_keeps_distinct_episode_candidates(tmp_path):
+    log_path = tmp_path / "job.log"
+    lines = ["0: iteration 10/100 | consumed samples: 100 |"]
+    first_terminal = None
+    fanout_terminals = []
+    for rank in (7, 8, 9, 10):
+        lines.append(f"{rank}: [rank{rank}]: Traceback (most recent call last):")
+        lines.extend(
+            f'{rank}: [rank{rank}]:   File "/workspace/train.py", line {frame}, in train'
+            for frame in range(65)
+        )
+        lines.append(f"{rank}: [rank{rank}]: RuntimeError: allocation failed: size={rank}")
+        fanout_terminals.append(len(lines))
+        if first_terminal is None:
+            first_terminal = len(lines)
+    lines.extend(
+        [
+            "11: [rank11]: Traceback (most recent call last):",
+            "11: [rank11]: ValueError: independent configuration failure",
+            "12: [rank12]: Traceback (most recent call last):",
+            "12: [rank12]: KeyError: independent missing mapping",
+        ]
+    )
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    bundle = build_l0_bundle(str(log_path))
+
+    assert len(bundle.failure_episodes) == 3
+    fanout_episode = bundle.failure_episodes[0]
+    assert fanout_episode.start_line == 2
+    assert fanout_episode.terminal_exception_line == first_terminal
+    assert "distributed exception fanout" in fanout_episode.reason
+    assert "timeout" not in fanout_episode.reason
+    assert [episode.terminal_exception_line for episode in bundle.failure_episodes[1:]] == [
+        len(lines) - 2,
+        len(lines),
+    ]
+    incident = next(
+        item for item in bundle.distributed_failure_incidents
+        if item.incident_type == "distributed_exception_fanout"
+    )
+    assert incident.member_event_lines == tuple(fanout_terminals)
+    assert incident.observed_rank_count == 4
+
+
+def test_interleaved_independent_failure_does_not_split_rank_fanout(tmp_path):
+    log_path = tmp_path / "job.log"
+    lines = ["0: iteration 10/100 | consumed samples: 100 |"]
+    fanout_terminals = []
+    for rank in (7, 8):
+        lines.append(f"{rank}: [rank{rank}]: Traceback (most recent call last):")
+        lines.extend(
+            f'{rank}: [rank{rank}]:   File "/workspace/train.py", line {frame}, in train'
+            for frame in range(50)
+        )
+        lines.append(f"{rank}: [rank{rank}]: RuntimeError: allocation failed: size={rank}")
+        fanout_terminals.append(len(lines))
+        if rank == 7:
+            lines.extend(
+                [
+                    "11: [rank11]: Traceback (most recent call last):",
+                    "11: [rank11]: ValueError: independent configuration failure",
+                ]
+            )
+    lines.extend(
+        [
+            "12: [rank12]: Traceback (most recent call last):",
+            "12: [rank12]: KeyError: independent missing mapping",
+        ]
+    )
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    bundle = build_l0_bundle(str(log_path))
+
+    assert len(bundle.failure_episodes) == 3
+    assert [episode.terminal_exception_line for episode in bundle.failure_episodes] == [
+        fanout_terminals[0],
+        fanout_terminals[0] + 2,
+        len(lines),
+    ]
+    incident = next(
+        item for item in bundle.distributed_failure_incidents
+        if item.incident_type == "distributed_exception_fanout"
+    )
+    assert incident.member_event_lines == tuple(fanout_terminals)
+
+
+def test_overlapping_rank_tracebacks_consolidate_same_incident(tmp_path):
+    log_path = tmp_path / "job.log"
+    lines = [
+        "0: iteration 10/100 | consumed samples: 100 |",
+        "7: [rank7]: Traceback (most recent call last):",
+        "8: [rank8]: Traceback (most recent call last):",
+    ]
+    lines.extend(
+        f'{rank}: [rank{rank}]:   File "/workspace/train.py", line {frame}, in train'
+        for frame in range(55)
+        for rank in (7, 8)
+    )
+    lines.extend(
+        [
+            "7: [rank7]: RuntimeError: allocation failed: size=7",
+            "8: [rank8]: RuntimeError: allocation failed: size=8",
+            "11: [rank11]: Traceback (most recent call last):",
+            "11: [rank11]: ValueError: independent configuration failure",
+        ]
+    )
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    bundle = build_l0_bundle(str(log_path))
+
+    assert len(bundle.failure_episodes) == 2
+    assert bundle.failure_episodes[0].start_line == 2
+    assert bundle.failure_episodes[0].terminal_exception_line == len(lines) - 3
+    assert bundle.failure_episodes[1].terminal_exception_line == len(lines)
+    assert bundle.distributed_failure_incidents[0].observed_rank_count == 2
+
+
+def test_ranked_exceptions_separated_by_progress_are_not_fanout(tmp_path):
+    log_path = tmp_path / "job.log"
+    log_path.write_text(
+        "\n".join(
+            [
+                "7: [rank7]: Traceback (most recent call last):",
+                "7: [rank7]: RuntimeError: allocation failed: size=7",
+                "0: [2026-10-20 15:22:23] iteration 10/100 | consumed samples: 100 |",
+                "8: [rank8]: Traceback (most recent call last):",
+                "8: [rank8]: RuntimeError: allocation failed: size=8",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    bundle = build_l0_bundle(str(log_path))
+
+    assert not bundle.distributed_failure_incidents
+    assert len(bundle.failure_episodes) == 1
+    assert bundle.failure_episodes[0].start_line == 4
+    assert bundle.failure_episodes[0].terminal_exception_line == 5
 
 
 def test_ranked_traceback_does_not_cross_next_same_rank_traceback():
