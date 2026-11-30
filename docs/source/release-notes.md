@@ -51,6 +51,10 @@ NVIDIA Resiliency Extension is a Python package for framework developers and use
 
 ### Removals
 
+- Removed the standalone `nvrx_watch` Slurm monitoring example. If a cron job
+  runs `python -m nvrx_watch` from this checkout, retire or update that entry
+  before upgrading.
+
 - Replaced the experimental `nvrx-control` command with
   `ft_launcher --ft-control-only` for external CPU control hosts. When cycle-info
   output is enabled, pass the compute job's ID with `--ft-cycle-info-job-id`.
