@@ -37,9 +37,9 @@ class Layer(nn.Module):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--layers', type=int, default=10)
+    parser.add_argument('--layers', type=int, default=2)
     parser.add_argument('--batch', type=int, default=16)
-    parser.add_argument('--hidden', type=int, default=128)
+    parser.add_argument('--hidden', type=int, default=8)
     parser.add_argument('--iters', type=int, default=1000)
     parser.add_argument('--ddp', action='store_true')
     parser.add_argument('--report_interval', type=int, default=100)
@@ -52,11 +52,9 @@ def parse_args():
 
 def setup_distributed():
     if int(os.getenv('WORLD_SIZE', '1')) > 1:
-        torch.distributed.init_process_group(backend='nccl', init_method='env://')
-
-
-def skip_if_condition(test_scenario):
-    return int(os.getenv('WORLD_SIZE', '1')) == 1 and test_scenario["gather_on_rank0"] is True
+        torch.distributed.init_process_group(
+            backend="nccl" if torch.cuda.is_available() else "gloo", init_method='env://'
+        )
 
 
 @pytest.mark.parametrize(
@@ -69,11 +67,6 @@ def skip_if_condition(test_scenario):
     ],
 )
 def test_report_elapsed_wrap_callables(test_scenario):
-    if skip_if_condition(test_scenario):
-        pytest.skip(
-            "Testing with gather_on_rank0=True option on multi GPU, but only 1 GPU is available"
-        )
-
     args = parse_args()
     world_size = int(os.getenv('WORLD_SIZE', '1'))
 
@@ -82,8 +75,10 @@ def test_report_elapsed_wrap_callables(test_scenario):
     else:
         rank = 0
 
-    torch.cuda.set_device(args.local_rank)
-    device = torch.device('cuda')
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.local_rank)
+        device = torch.device("cuda")
 
     model = nn.Sequential(
         *[Layer(args.hidden, args.hidden, bias=False) for _ in range(args.layers)]
@@ -147,11 +142,6 @@ def test_report_elapsed_wrap_callables(test_scenario):
     ],
 )
 def test_report_elapsed_det_section(test_scenario):
-    if skip_if_condition(test_scenario):
-        pytest.skip(
-            "Testing with gather_on_rank0=True option on multi GPU, but only 1 GPU is available"
-        )
-
     args = parse_args()
     world_size = int(os.getenv('WORLD_SIZE', '1'))
 
@@ -160,8 +150,10 @@ def test_report_elapsed_det_section(test_scenario):
     else:
         rank = 0
 
-    torch.cuda.set_device(args.local_rank)
-    device = torch.device('cuda')
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.local_rank)
+        device = torch.device("cuda")
 
     model = nn.Sequential(
         *[Layer(args.hidden, args.hidden, bias=False) for _ in range(args.layers)]
@@ -183,7 +175,7 @@ def test_report_elapsed_det_section(test_scenario):
     for i in range(args.iters):
         data = torch.rand(args.batch, args.hidden, device=device)
 
-        with straggler.Detector.detection_section("fwd", profile_cuda=True):
+        with straggler.Detector.detection_section("fwd"):
             model(data)
 
         assert i == straggler.Detector.report_interval_tracker.current_iter
@@ -217,8 +209,10 @@ def test_report_min_interval_is_profiling_interval():
     args = parse_args()
     world_size = int(os.getenv('WORLD_SIZE', '1'))
 
-    torch.cuda.set_device(args.local_rank)
-    device = torch.device('cuda')
+    device = torch.device("cpu")
+    if torch.cuda.is_available():
+        torch.cuda.set_device(args.local_rank)
+        device = torch.device("cuda")
 
     model = nn.Sequential(
         *[Layer(args.hidden, args.hidden, bias=False) for _ in range(args.layers)]
@@ -239,7 +233,7 @@ def test_report_min_interval_is_profiling_interval():
     for _ in range(args.iters):
         data = torch.rand(args.batch, args.hidden, device=device)
 
-        with straggler.Detector.detection_section("fwd", profile_cuda=True):
+        with straggler.Detector.detection_section("fwd"):
             _ = model(data)
 
         report = straggler.Detector.generate_report_if_interval_elapsed()
@@ -257,7 +251,4 @@ def test_report_min_interval_is_profiling_interval():
 
 if __name__ == '__main__':
     setup_distributed()
-    if torch.distributed.get_rank() == 0:
-        pytest.main(["tests/unit/test_reporting_elapsed.py"])
-    else:
-        pytest.main(["-q", "tests/unit/test_reporting_elapsed.py"])
+    sys.exit(pytest.main(["-q", __file__]))

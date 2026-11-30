@@ -72,7 +72,7 @@ install_nvrx_packages() {
     fi
 
     echo "  Installing nvidia-resiliency-ext (editable from repo)..."
-    STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 pip install \
+    pip install \
         --no-cache-dir \
         "${pip_extra_args[@]}" \
         -e "${repo_dir}" \

@@ -20,7 +20,7 @@ For detailed documentation and usage information about each component, please re
   - Providing an efficient framework for local checkpointing.
 
 - **[Straggler Detection](https://nvidia.github.io/nvidia-resiliency-ext/straggler_det/index.html)**
-  - Monitoring GPU and CPU performance of ranks.  
+  - Comparing wall-clock timings of training sections across ranks and against each rank’s history.
   - Identifying slower ranks that may impede overall training efficiency.
 
 ## Installation

@@ -174,9 +174,6 @@ def test_straggler_sections_detected(test_scenario):
 
     found_stragglers = report.identify_stragglers()
 
-    assert not found_stragglers['straggler_gpus_relative']
-    assert not found_stragglers['straggler_gpus_individual']
-
     if 'stragglers' in test_scenario.keys():
         if test_scenario['stragglers']:
             # verify that all stragglers are detected

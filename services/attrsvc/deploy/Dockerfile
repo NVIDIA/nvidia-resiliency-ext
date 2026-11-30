@@ -55,7 +55,6 @@ RUN pip install --no-cache-dir -r services/attrsvc/deploy/requirements.txt
 # Install the root package code without pulling workload-side dependencies.
 COPY pyproject.toml README.md build.py ./
 COPY src/ ./src/
-ENV STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1
 ARG NVRX_PACKAGE_VERSION=0.0.0
 RUN POETRY_DYNAMIC_VERSIONING_BYPASS="${NVRX_PACKAGE_VERSION}" \
     pip install --no-cache-dir --no-deps .

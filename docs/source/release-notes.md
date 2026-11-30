@@ -51,6 +51,13 @@ NVIDIA Resiliency Extension is a Python package for framework developers and use
 
 ### Removals
 
+- Removed CUPTI kernel profiling and its native extension from the NVRx straggler
+  detector. Use `section_relative_perf_scores` and `section_individual_perf_scores`
+  for host wall-clock comparisons. GPU scores, kernel summaries and GPU threshold
+  arguments have been removed. Omit `profile_cuda` on sections and callable wrappers
+  (explicit `False` still works). Pass section thresholds by keyword to
+  `identify_stragglers()`. [Straggler usage guide](straggler_det/usage_guide.rst)
+
 - Replaced the experimental `nvrx-control` command with
   `ft_launcher --ft-control-only` for external CPU control hosts. When cycle-info
   output is enabled, pass the compute job's ID with `--ft-cycle-info-job-id`.
