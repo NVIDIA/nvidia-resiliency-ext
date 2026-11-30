@@ -466,9 +466,7 @@ def test_a_named_pipe_is_skipped_rather_than_blocked_on(experiment):
 
 
 def test_the_killed_node_reaches_the_failure_evidence(experiment):
-    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import (
-        finalize_log_snapshot,
-    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
 
     base, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
@@ -490,9 +488,7 @@ def test_the_sibling_narrative_event_resolves(experiment):
         build_failure_narrative,
         narrative_references_resolve,
     )
-    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import (
-        finalize_log_snapshot,
-    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
 
     base, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
@@ -507,3 +503,34 @@ def test_the_sibling_narrative_event_resolves(experiment):
 
     assert narrative["events"][0]["kind"] == "sibling_evidence_appended"
     assert narrative_references_resolve(finalized.bundle, narrative)
+
+
+def test_a_replayed_bundle_still_carries_the_appended_lines(experiment, tmp_path):
+    """A written bundle is replayed instead of re-reading the log.
+
+    The encoder wrote these and the reader dropped them, so a replay
+    analysed without the lines the probe had gone and fetched.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.codec import (
+        read_l0_bundle,
+        write_l0_bundle,
+    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+    assert bundle.sibling_evidence
+
+    written = tmp_path / "bundle.json"
+    write_l0_bundle(str(written), bundle)
+    replayed = read_l0_bundle(str(written), expected_log_path=cycle)
+
+    assert replayed.sibling_evidence == bundle.sibling_evidence
