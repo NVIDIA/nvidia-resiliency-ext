@@ -289,3 +289,41 @@ def test_a_budget_larger_than_the_retained_history_is_rejected():
             {**base, "policy_contexts": {"host_oom_confirmation_retry": {"allowed_retries": 11}}},
             environ={},
         )
+
+
+def test_a_replayed_bundle_still_knows_the_oom_was_confirmed(tmp_path):
+    """Replay reads a written bundle instead of the log.
+
+    The encoder saved the confirmed set and the reader dropped it, so a
+    replayed attempt looked like one where the kernel had killed nothing
+    and a repeating host OOM would restart instead of stopping.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.codec import (
+        read_l0_bundle,
+        write_l0_bundle,
+    )
+
+    log = tmp_path / "job.log"
+    log.write_text(
+        "\n".join(
+            [
+                "0: [2026-02-16 11:35:00] iteration 41/100 | consumed samples: 1024 |",
+                "7: Killed",
+                (
+                    "7: slurmstepd: error: Detected 3 oom_kill events in StepId=1.0. "
+                    "Some of the step tasks have been OOM Killed."
+                ),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bundle = build_l0_bundle(str(log))
+    assert HOST_OOM_CONFIRMATION_ID in bundle.confirmed_cause_registry_ids
+
+    written = tmp_path / "bundle.json"
+    write_l0_bundle(str(written), bundle)
+    replayed = read_l0_bundle(str(written), expected_log_path=str(log))
+
+    assert replayed.confirmed_cause_registry_ids == bundle.confirmed_cause_registry_ids

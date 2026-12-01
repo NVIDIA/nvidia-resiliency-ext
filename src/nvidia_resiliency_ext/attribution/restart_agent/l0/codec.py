@@ -131,6 +131,9 @@ def _bundle(value: Mapping[str, Any]) -> L0Bundle:
         sibling_evidence=tuple(
             _sibling_evidence_line(item) for item in value.get("sibling_evidence") or ()
         ),
+        confirmed_cause_registry_ids=tuple(
+            str(item) for item in value.get("confirmed_cause_registry_ids") or ()
+        ),
     )
 
 
