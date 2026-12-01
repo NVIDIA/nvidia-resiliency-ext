@@ -206,12 +206,13 @@ class Settings(BaseSettings):
         description="Log size/mtime polling interval during the bounded terminal drain wait.",
     )
     SIBLING_EVIDENCE_ENABLED: bool = Field(
-        default=False,
+        default=True,
         description=(
             "Append evidence found beside the log - the scheduler's own output - to "
-            "the source view, so L0-L4 read it along with the log. Off by default; "
-            "has no effect while RESTART_AGENT_PROGRESSIVE_ENABLED is on, which "
-            "precomputes L0 from the log alone."
+            "the source view, so L0-L4 read it along with the log. A probe that "
+            "finds nothing costs one directory listing and leaves the analysis "
+            "exactly as it was, so this is on by default. Turning it on makes the "
+            "analysis read the log itself rather than reuse a precomputed L0A."
         ),
     )
     RESTART_AGENT_PROGRESSIVE_ENABLED: bool = Field(

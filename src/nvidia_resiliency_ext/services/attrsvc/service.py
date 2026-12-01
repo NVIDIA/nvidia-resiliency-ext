@@ -129,15 +129,12 @@ def _sibling_evidence_factory(
     """The log-source factory, widened to include evidence beside the log.
 
     Returns ``None`` - meaning the ordinary factory - unless the setting is on.
-    Progressive analysis precomputes L0 from the log alone as the cycle runs,
-    and never reaches this factory, so the two are reported as exclusive
-    rather than left to look enabled while doing nothing.
+    A caller that gets a factory back has to stop handing the analysis a
+    finalized L0A: that path never opens a source, so it would read the log
+    alone while reporting this as enabled.
     """
 
     if not cfg.SIBLING_EVIDENCE_ENABLED:
-        return None
-    if cfg.RESTART_AGENT_PROGRESSIVE_ENABLED and cfg.PROGRESSIVE_ANALYSIS != "off":
-        logger.warning("SIBLING_EVIDENCE_ENABLED has no effect while progressive analysis is on")
         return None
     allowed_root = cfg.ALLOWED_ROOT
 
@@ -193,12 +190,14 @@ class AttributionHttpAdapter:
             "set" if os.environ.get("SLACK_BOT_TOKEN") else "unset",
             os.environ.get("NVRX_ATTRSVC_SLACK_NOTIFY_ACTIONS"),
         )
+        sibling_factory = _sibling_evidence_factory(cfg, restart_config)
         self._backend: AttributionServiceBackend = RestartAgentServiceBackend(
             allowed_root=cfg.ALLOWED_ROOT,
             runtime=build_restart_agent_runtime(
                 restart_config,
-                log_source_factory=_sibling_evidence_factory(cfg, restart_config),
+                log_source_factory=sibling_factory,
             ),
+            reads_beyond_log=sibling_factory is not None,
             config=restart_config,
             slack_notifier=slack_notifier,
             cache_file=cfg.CACHE_FILE,
