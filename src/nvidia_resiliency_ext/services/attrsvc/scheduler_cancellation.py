@@ -59,7 +59,7 @@ _CANCELLED_RE = re.compile(
 _OPERATOR_REASONS = ("signal terminated", "time limit", "preemption", "preempt")
 
 #: slurm's own closing statement that the whole array is going down.
-_ALL_TASKS_RE = re.compile(r"Cancelling all remaining tasks of \d+", re.IGNORECASE)
+_ALL_TASKS_RE = re.compile(r"Cancelling all remaining tasks of (?:array )?\d+", re.IGNORECASE)
 
 #: Task 0's exit, which is what gives its cancellation marker an ordering.
 _TASK0_EXIT_RE = re.compile(r"Task 0 exiting \(rc=-?\d+\)", re.IGNORECASE)
@@ -134,9 +134,16 @@ def cancellation_evidence(
             continue
         if not claim.claims(output.closed_at):
             continue
-        if not any(_is_operator_cancellation(text) for _, text in marked):
+        is_cancelled = any(_is_operator_cancellation(text) for _, text in marked)
+        # Task 0's lines are kept whether or not task 0 itself was cancelled.
+        # Its exit is the ordering that separates an outside stop from its own
+        # exit trap taking the peers down, and dropping the output that holds
+        # no cancellation marker drops exactly the case the ordering settles:
+        # task 0 exited first, and the peers were cancelled by the trap.
+        if not is_cancelled and output.task != "0":
             continue
-        cancelled += 1
+        if is_cancelled:
+            cancelled += 1
         if _ALL_TASKS_RE.search(output.text):
             job_wide = True
         into = task0 if output.task == "0" else peers

@@ -277,3 +277,52 @@ def test_a_time_limit_is_a_cancellation_this_reports(experiment):
     found = scheduler_cancellation.cancellation_evidence(cycle)
     assert found is not None
     assert "TIME LIMIT" in found.lines[0].text
+
+
+def test_task_zero_exiting_first_is_reported_even_though_it_was_not_cancelled(experiment):
+    """The trap case: task 0 ends, its trap cancels the peers.
+
+    Task 0 carries no cancellation marker of its own there, and dropping its
+    output would hide the ordering that says the run ended on its own terms.
+    """
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    path = slurm_out / f"slurm-{JOB}_0.out"
+    path.write_text(
+        "  0: training started\n"
+        "Task 0 exiting (rc=0)\n"
+        f"Cancelling all remaining tasks of {JOB}.\n"
+        f"slurmstepd: *** STEP {JOB}.0 ON node0001-T01 CANCELLED AT"
+        f" {_iso(BASE + CYCLE - 30)} DUE TO TASK FAILURE ***\n"
+    )
+    os.utime(path, (BASE + CYCLE - 30,) * 2)
+    for task in range(1, 4):
+        _batch_output(slurm_out, task, at=BASE + CYCLE - 30)
+
+    found = scheduler_cancellation.cancellation_evidence(cycle)
+    assert found is not None
+    task0 = [line for line in found.lines if line.origin.endswith(f"slurm-{JOB}_0.out")]
+    assert task0, "task 0's output must survive so its ordering can be read"
+    assert "Task 0 exiting" in task0[0].text
+    assert found.lines[0] is task0[0], "task 0 still comes first"
+    # Only the peers were cancelled, and the tally says so.
+    tally = next(line for line in found.rendered() if "batch outputs" in line)
+    assert "3 of 4 batch outputs" in tally
+
+
+def test_the_array_wording_is_recognised(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    path = slurm_out / f"slurm-{JOB}_0.out"
+    path.write_text(
+        _cancelled(BASE + CYCLE - 30, 1) + "\n"
+        f"Cancelling all remaining tasks of array {JOB}.\n"
+        f"slurmstepd: *** STEP {JOB}.0 ON node0001-T01 CANCELLED AT"
+        f" {_iso(BASE + CYCLE - 30)} DUE TO SIGNAL Terminated ***\n"
+    )
+    os.utime(path, (BASE + CYCLE - 30,) * 2)
+
+    found = scheduler_cancellation.cancellation_evidence(cycle)
+    tally = next(line for line in found.rendered() if "batch outputs" in line)
+    assert "cancelling all remaining tasks of the array" in tally
