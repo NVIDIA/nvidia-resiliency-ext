@@ -19,9 +19,14 @@ import json
 import signal
 import sys
 import textwrap
+import types
+from unittest.mock import patch
 
 import pytest
-from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs, start_processes
+from torch.distributed.elastic.multiprocessing import DefaultLogsSpecs
+from torch.distributed.elastic.multiprocessing import errors as torch_errors
+from torch.distributed.elastic.multiprocessing import start_processes
+from torch.distributed.elastic.multiprocessing.api import SignalException
 from torch.distributed.elastic.multiprocessing.errors import ProcessFailure
 
 from nvidia_resiliency_ext.fault_tolerance import process_failure_patch
@@ -30,12 +35,17 @@ NOT_AVAILABLE = "<N/A>"
 
 
 @pytest.fixture
-def patched(monkeypatch):
-    """Apply the patch for one test and restore torch's ProcessFailure afterwards."""
-    monkeypatch.setattr(ProcessFailure, "__post_init__", ProcessFailure.__post_init__)
-    monkeypatch.setattr(
-        process_failure_patch, "_original_post_init", process_failure_patch._original_post_init
-    )
+def unpatched(monkeypatch):
+    """Give the test torch's own ProcessFailure.__post_init__ and restore the state afterwards."""
+    torch_post_init = process_failure_patch._original_post_init or ProcessFailure.__post_init__
+    monkeypatch.setattr(ProcessFailure, "__post_init__", torch_post_init)
+    monkeypatch.setattr(process_failure_patch, "_original_post_init", None)
+    return torch_post_init
+
+
+@pytest.fixture
+def patched(unpatched):
+    """Apply the patch for one test."""
     process_failure_patch.apply_process_failure_patch()
 
 
@@ -119,6 +129,33 @@ def test_applying_twice_wraps_once(patched):
     assert (
         ProcessFailure.__post_init__ is process_failure_patch._post_init_tolerating_bad_error_file
     )
+
+
+def test_signal_while_reading_error_file_reaches_caller(patched, tmp_path, monkeypatch):
+    # torch raises SignalException from its SIGTERM/SIGINT handler wherever the main thread
+    # is, here while the error file is parsed. The launcher must still see it.
+    def load_interrupted_by_sigterm(fp):
+        raise SignalException("Process got signal: 15", sigval=signal.SIGTERM)
+
+    monkeypatch.setattr(
+        torch_errors, "json", types.SimpleNamespace(load=load_interrupted_by_sigterm)
+    )
+    error_file = tmp_path / "error.json"
+    error_file.write_text("{}")
+
+    with pytest.raises(SignalException):
+        _failure(error_file, exitcode=-signal.SIGABRT)
+
+
+def test_not_applied_without_set_no_reply_file(unpatched, monkeypatch):
+    monkeypatch.delattr(ProcessFailure, "_set_no_reply_file")
+
+    with patch.object(process_failure_patch.logger, "warning") as warning:
+        process_failure_patch.apply_process_failure_patch()
+
+    assert ProcessFailure.__post_init__ is unpatched
+    assert process_failure_patch._original_post_init is None
+    warning.assert_called_once()
 
 
 # The worker does what @record does on an exception, open(file, "w"), and dies before

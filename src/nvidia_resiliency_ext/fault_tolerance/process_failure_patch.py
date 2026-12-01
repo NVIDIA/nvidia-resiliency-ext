@@ -47,11 +47,18 @@ logger = logging.getLogger(LogConfig.name)
 # torch's ProcessFailure.__post_init__, set when the patch is applied.
 _original_post_init: Optional[Callable[[ProcessFailure], None]] = None
 
+# What reading and parsing a broken error file raises: OSError if it cannot be opened,
+# ValueError for invalid JSON or UTF-8 (JSONDecodeError, UnicodeDecodeError) or a bad
+# timestamp, LookupError and TypeError for JSON without the expected structure.
+# Not Exception: torch's SignalException (SIGTERM/SIGINT) derives from it and must
+# reach the launcher.
+_UNREADABLE_ERROR_FILE_ERRORS = (OSError, ValueError, LookupError, TypeError)
+
 
 def _post_init_tolerating_bad_error_file(self: ProcessFailure) -> None:
     try:
         _original_post_init(self)
-    except Exception as e:
+    except _UNREADABLE_ERROR_FILE_ERRORS as e:
         logger.warning(
             "Unreadable error file %s of local_rank %s (pid %s, exitcode %s): %r. "
             "Recording the failure without the worker's error details.",
@@ -73,11 +80,18 @@ def _post_init_tolerating_bad_error_file(self: ProcessFailure) -> None:
 def apply_process_failure_patch() -> None:
     """Make ProcessFailure treat an unreadable worker error file as a missing one.
 
-    Applying it more than once has no further effect.
+    Applying it more than once has no further effect. If torch's ProcessFailure has no
+    ``_set_no_reply_file``, it logs a warning and leaves ProcessFailure unchanged.
     """
     global _original_post_init
 
     if ProcessFailure.__post_init__ is _post_init_tolerating_bad_error_file:
+        return
+    if not hasattr(ProcessFailure, "_set_no_reply_file"):
+        logger.warning(
+            "torch's ProcessFailure has no _set_no_reply_file; not patching it. "
+            "An unreadable worker error file will stop the launcher."
+        )
         return
     _original_post_init = ProcessFailure.__post_init__
     ProcessFailure.__post_init__ = _post_init_tolerating_bad_error_file
