@@ -342,5 +342,8 @@ def test_category_41_defers_to_the_categories_that_outrank_it():
 
     assert "is cat 1, and the EOF is teardown" in description
     assert "That is cat 7, and the IPC reset is teardown" in description
+    # The exception type alone must not route a software fault to hardware.
+    assert "A bare c10::AcceleratorError is not enough" in description
+    assert "cat 30" in description
     # Cat 7 is the one being deferred to, and it still describes the fault.
     assert "peer-access failure" in category_by_id(7).description
