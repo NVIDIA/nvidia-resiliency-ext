@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import http.client
 import threading
+import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -16,7 +18,6 @@ from nvidia_resiliency_ext.services.attrsvc.slack import (
     SlackNotifier,
     format_details,
     format_summary,
-    format_timing,
     latest_result_item,
     parse_channels,
     parse_notify_actions,
@@ -287,13 +288,60 @@ def test_notify_sends_for_configured_non_default_action(monkeypatch):
 
 
 def test_notify_counts_failures_without_raising(monkeypatch):
-    monkeypatch.setattr(slack_mod, "SlackApiError", RuntimeError)
-    notifier = _notifier(monkeypatch, client=_StubClient(error=RuntimeError("channel_not_found")))
+    notifier = _notifier(
+        monkeypatch, client=_StubClient(error=SlackApiError("channel_not_found", response=None))
+    )
 
     assert notifier.notify(_job(), _parsed()) is False
     assert notifier.stats.attempts == 1
     assert notifier.stats.failed == 1
     assert notifier.stats.sent == 0
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SlackApiError("channel_not_found", response=None),
+        TimeoutError("timed out"),
+        ConnectionResetError("peer reset"),
+        urllib.error.URLError("name resolution failed"),
+        http.client.RemoteDisconnected("closed without response"),
+    ],
+    ids=["api_error", "timeout", "conn_reset", "url_error", "disconnected"],
+)
+def test_one_channel_failing_still_delivers_the_rest(monkeypatch, failure):
+    """The point of fanning out is that channels do not share a fate.
+
+    Only the first of these is an API error. The rest come from the HTTP layer
+    under WebClient, and an earlier revision let them escape the loop, so a
+    timeout on the first channel cost every later channel its alert.
+    """
+
+    class _FirstChannelFails(_StubClient):
+        def chat_postMessage(self, channel, text, thread_ts=None):
+            if channel == "#first":
+                raise failure
+            return super().chat_postMessage(channel, text, thread_ts)
+
+    client = _FirstChannelFails()
+    notifier = _notifier(monkeypatch, client=client, channels=("#first", "#second"))
+
+    assert notifier.notify(_job(), _parsed()) is True
+    assert [m["channel"] for m in client.summaries] == ["#second"]
+    assert notifier.stats.channel_failures == 1
+    assert notifier.stats.sent == 1
+    assert notifier.stats.failed == 0
+
+
+def test_a_programming_error_is_not_swallowed_as_a_delivery_failure(monkeypatch):
+    """A narrow catch, so a bug here surfaces instead of being logged once per
+    channel and counted as Slack being unreachable."""
+
+    client = _StubClient(error=AttributeError("notifier bug"))
+    notifier = _notifier(monkeypatch, client=client, channels=("#first", "#second"))
+
+    with pytest.raises(AttributeError):
+        notifier.notify(_job(), _parsed())
 
 
 def test_stats_as_dict_exposes_all_counters(monkeypatch):
@@ -826,7 +874,7 @@ def test_backend_notifies_on_terminal_completion(monkeypatch):
     class _Recorder:
         enabled = True
 
-        def notify(self, identity, result, timing=None):
+        def notify(self, identity, result):
             sent.append((identity, result))
             return True
 
@@ -867,7 +915,7 @@ def test_backend_notification_failure_does_not_break_analysis():
     class _Exploding:
         enabled = True
 
-        def notify(self, identity, result, timing=None):
+        def notify(self, identity, result):
             raise RuntimeError("slack is down")
 
     entry = SimpleNamespace(job_id="1", user="u", log_path="/x.log", cycle_id=None)
@@ -1108,10 +1156,9 @@ def test_a_failed_reply_does_not_fail_the_alert(monkeypatch):
     class _ReplyFails(_StubClient):
         def chat_postMessage(self, channel, text, thread_ts=None):
             if thread_ts is not None:
-                raise RuntimeError("thread_not_found")
+                raise SlackApiError("thread_not_found", response=None)
             return super().chat_postMessage(channel, text)
 
-    monkeypatch.setattr(slack_mod, "SlackApiError", RuntimeError)
     client = _ReplyFails()
     notifier = _notifier(monkeypatch, client=client)
 
@@ -1185,9 +1232,7 @@ def test_backend_passes_the_cycle_to_the_alert():
         cycle_id=2,
     )
     backend = SimpleNamespace(
-        _slack_notifier=SimpleNamespace(
-            enabled=True, notify=lambda i, r, t=None: sent.append(i) or True
-        ),
+        _slack_notifier=SimpleNamespace(enabled=True, notify=lambda i, r: sent.append(i) or True),
         _lock=threading.RLock(),
         _entries={"k": entry},
         _public_result=lambda e: SimpleNamespace(
@@ -1427,69 +1472,6 @@ def test_identity_fields_from_the_wire_are_escaped():
 
 
 # ─── one run opens exactly one thread ───
-
-
-def _timing(**over):
-    base = {
-        "cycle_started_at": "2026-11-05T12:18:44-08:00",
-        "analysis_started_at": "2026-11-05T15:18:44-08:00",
-        "l0_answer_at": "2026-11-05T15:18:58-08:00",
-        "l4_answer_at": "2026-11-05T15:19:26-08:00",
-        "cycle_to_analysis_s": 10800.0,
-        "analysis_to_l0_answer_s": 14.2,
-        "analysis_to_l4_answer_s": 42.1,
-        "llm_api_wall_clock_s": 26.8,
-    }
-    base.update(over)
-    return base
-
-
-def test_timing_block_reports_each_mark_and_the_llm_share():
-    text = format_timing(_timing())
-
-    assert "*Analysis timing:*" in text
-    assert "`12:18:44`" in text  # cycle start, time only
-    assert "`15:18:44`" in text  # analysis start
-    assert "(3h0m into the cycle)" in text
-    assert "`15:18:58`" in text and "(+14.2s)" in text
-    assert "`15:19:26`" in text and "(+42.1s)" in text
-    assert "`26.8s` of `42.1s`" in text and "(64%)" in text
-
-
-def test_timing_block_is_last_so_it_never_precedes_the_verdict():
-    detail = format_details(_job(), _parsed(), _timing())
-    assert detail.index("*Analysis timing:*") > detail.index("*Terminal issue:*")
-
-
-def test_timing_is_absent_when_not_supplied():
-    """Every existing caller passes nothing and must get the old message."""
-    assert format_timing(None) == ""
-    assert format_timing({}) == ""
-    assert "*Analysis timing:*" not in format_details(_job(), _parsed())
-
-
-def test_timing_block_survives_a_half_measured_attempt():
-    """An attempt that never reached L4 still reports what it did reach."""
-    text = format_timing(
-        _timing(l4_answer_at=None, analysis_to_l4_answer_s=None, llm_api_wall_clock_s=None)
-    )
-    assert "*Analysis timing:*" in text
-    assert "`15:18:58`" in text
-    assert "L4 answer" not in text
-    assert "LLM API" not in text
-
-
-def test_llm_share_is_omitted_rather_than_divided_by_zero():
-    text = format_timing(_timing(analysis_to_l4_answer_s=0))
-    assert "`26.8s`" in text
-    assert "%" not in text
-
-
-def test_durations_are_sized_for_a_reader():
-    # A span is rendered at a scale a reader can size up at a glance.
-    assert "(45.0s into the cycle)" in format_timing(_timing(cycle_to_analysis_s=45))
-    assert "(3m20s into the cycle)" in format_timing(_timing(cycle_to_analysis_s=200))
-    assert "(2h5m into the cycle)" in format_timing(_timing(cycle_to_analysis_s=7500))
 
 
 def test_channels_parse_from_comma_or_space():

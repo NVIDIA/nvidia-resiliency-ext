@@ -5,8 +5,13 @@
 #
 # Stamp the build so /healthz can identify it:
 #   docker build -t nvrx-attrsvc -f services/attrsvc/deploy/Dockerfile \
-#       --build-arg NVRX_PACKAGE_VERSION="$(git describe --tags --always --dirty)" \
-#       --build-arg NVRX_BUILD_TAG="main-$(git rev-parse --short=8 HEAD)" .
+#       --build-arg NVRX_PACKAGE_VERSION="0.5.0.dev+$(git rev-parse --short=8 HEAD)" \
+#       --build-arg NVRX_BUILD_TAG="$(git describe --tags --always --dirty)" .
+#
+# NVRX_PACKAGE_VERSION has to be a valid package version: it is passed through
+# to POETRY_DYNAMIC_VERSIONING_BYPASS, and between releases "git describe"
+# yields something like v0.5.0-10-gabcdc9c, which the install then rejects.
+# NVRX_BUILD_TAG is free-form, so the readable git description belongs there.
 #
 # Run:
 #   docker run -d \
@@ -16,6 +21,10 @@
 #       -v /path/to/logs:/data/logs:ro \
 #       -v /secure/llm_api_key:/run/secrets/llm_api_key:ro \
 #       nvrx-attrsvc
+#
+# Site settings -- the allowed root, the model credential, Slack -- may also be
+# put in /var/lib/nvrx/attrsvc.env, which the service reads at startup; see
+# attrsvc.env.example. Anything passed with -e or --env-file wins over it.
 #
 # Build from repo root to include nvidia_resiliency_ext library
 
@@ -36,7 +45,10 @@ RUN apt-get -o APT::Sandbox::User=root update && \
     rm -rf /var/lib/apt/lists/*
 
 # Install the standalone service dependencies independently from the root
-# package's workload-side dependency set.
+# package's workload-side dependency set. --no-deps below drops every declared
+# dependency, including the ones attrsvc imports at runtime, so anything the
+# service imports has to be listed here too; test_attrsvc_service_requirements
+# fails if this file and pyproject disagree.
 COPY services/attrsvc/deploy/requirements.txt ./services/attrsvc/deploy/requirements.txt
 RUN pip install --no-cache-dir -r services/attrsvc/deploy/requirements.txt
 
@@ -70,11 +82,17 @@ RUN command -v nvrx-attrsvc && \
 # here instead: an image that serves but never alerts looks healthy.
 RUN python -c "from nvidia_resiliency_ext.attribution.postprocessing.slack import HAS_SLACK; assert HAS_SLACK, 'slack-sdk missing: alerting would be silently disabled'"
 
-# Health check
+# Health check. Build with docker, or podman --format docker: podman's default
+# OCI format drops HEALTHCHECK silently, leaving an image with no probe at all.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD curl -sf http://localhost:8000/healthz || exit 1
 
-# Default environment
+# The bind address is a property of running in a container, not a site
+# preference: the service defaults to 127.0.0.1, which is right for a host
+# install and useless in a namespace, where published ports would reach a
+# listener answering only inside it. The port is baked alongside it so EXPOSE
+# and the health check agree with what the service actually listens on. A
+# deployment that needs a different port overrides both.
 ENV NVRX_ATTRSVC_HOST=0.0.0.0
 ENV NVRX_ATTRSVC_PORT=8000
 

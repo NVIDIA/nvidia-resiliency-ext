@@ -38,12 +38,17 @@ NVRx-owned processes read Lens settings with the `NVRX_OTEL_` prefix first and f
 
 Resource attributes describe a process and remain fixed after provider initialization. Span attributes describe an operation, including values that change within the process. Resource publication accepts scalar strings, booleans, integers and floats, encoded as strings in `OTEL_RESOURCE_ATTRIBUTES`. Span attributes also accept homogeneous arrays of those types.
 
-| Process                      | `service.name`     | `service.instance.id` |
-| ---------------------------- | ------------------ | --------------------- |
-| Launcher agent               | `nvrx.ft_launcher` | `nvrx-agent-<node>`   |
-| Persistent checkpoint worker | `nvrx.ckpt_worker` | `nvrx-ckpt<rank>`     |
+| Process                      | `service.name`        | `service.instance.id`   |
+| ---------------------------- | --------------------- | ----------------------- |
+| Launcher agent               | `nvrx.ft_launcher`    | `node-agent-<node>`     |
+| Job controller               | `nvrx.job_controller` | `job-controller-<node>` |
+| Persistent checkpoint worker | `nvrx.ckpt_worker`    | `nvrx-ckpt<rank>`       |
 
 These IDs can repeat across restarts. Job identity, such as `nv.dl.job.uuid`, comes from the launching environment or training framework. The launcher also records `nv.nvrx.ftl.node` on its Resource. The framework owns trainer identity.
+
+Each telemetry-emitting process initializes its own provider. The control supervisor passes the existing environment, including `OTEL_RESOURCE_ATTRIBUTES`, to exec'd children; it does not pass a live provider. The node-agent and job-controller supply their own service and instance identities. The controller sets `nv.nvrx.ftl.node` to its host's fully qualified name and passes that same identity to the attribution poller. It stops the poller before bounded telemetry shutdown; flushing consumes part of the existing TCPStore shutdown grace.
+
+Rank monitors, timeout-dump collectors, gRPC aggregators, the supervisor, and the managed attribution server currently emit ordinary logs without OTEL spans. Adding instrumentation to those processes requires provider initialization in their own entrypoints. Rank monitors are forked before node-agent telemetry initialization, so later setup in the parent does not initialize a provider in them.
 
 ### Worker resources
 
@@ -179,3 +184,9 @@ Missing dependencies or import failures leave NVRx span instrumentation inert. S
 The checkpoint worker converts SIGTERM to `SystemExit`, allowing cleanup to run. NVRx waits up to two seconds for background telemetry shutdown. The launcher also flushes after recording a detected fault, before restart handling.
 
 Shutdown and flush are best effort. Ending a span does not guarantee export; buffered anchors and child spans can be lost on exit. If a phase never closes, it has no duration summary.
+
+## Random number generators
+
+Lens draws span and trace IDs from its own generator, so creating spans leaves Python's global `random` state unchanged. The OTLP exporters that Lens configures do not. As of OpenTelemetry 1.45.2, they draw retry jitter from the global `random` module: the HTTP exporters on every export, and the gRPC exporters when an export fails. Exports run on the batch processor's thread, or on the caller's thread during a flush, at times that vary between runs. With telemetry enabled, the global `random` sequence is therefore not reproducible, even if a checkpoint saves and restores its state.
+
+Training code that needs reproducible randomness should draw from its own generator, such as `random.Random(seed)`, `numpy.random.Generator` or `torch.Generator`. The exporters do not use NumPy or PyTorch generators.

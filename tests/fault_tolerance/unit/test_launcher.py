@@ -13,15 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import contextlib
+import json
 import logging
 import os
+import pickle
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -29,16 +35,24 @@ import pytest
 from torch.distributed.elastic.agent.server.api import RunResult, WorkerState
 from torch.distributed.elastic.rendezvous.api import RendezvousGracefulExitError
 
-from nvidia_resiliency_ext.fault_tolerance import launcher
+from nvidia_resiliency_ext.fault_tolerance import launcher, log_funnel
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
+from nvidia_resiliency_ext.fault_tolerance.data import (
+    LauncherChannelMsg,
+    RankTimeout,
+    TimeoutKind,
+    TimeoutStopMsg,
+)
 from nvidia_resiliency_ext.fault_tolerance.launcher import UnhealthyNodeException
 from nvidia_resiliency_ext.fault_tolerance.utils import (
     DEFAULT_NO_RESTART_EXIT_CODE,
     RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
     RDZV_SHUTDOWN_REASON_NO_PROGRESS,
+    encode_ipc_frame,
 )
 from nvidia_resiliency_ext.shared_utils import semconv, telemetry
 from nvidia_resiliency_ext.shared_utils.os_utils import resolve_under_allowed_roots
+from nvidia_resiliency_ext.shared_utils.proto import nvrx_interface_pb2 as pb
 
 WORLD_SIZE = 4
 DEFAULT_TIMEOUT = 90
@@ -191,9 +205,8 @@ def test_ranks_exit_gracefully(tmp_dir):
 
 
 def test_launcher_sigterm_graceful_exit(tmp_dir):
-    # Simulated preemption:
-    # Launcher get SIGTERM, ranks exit gracefully with code 0.
-    # No error should be returned by the launcher.
+    # The control-host agent receives SIGTERM and workers exit zero. This does
+    # not prove training completed, so the supervisor must fail the generation.
     cmd_to_run = f"{_get_util_script_path()} --scenario={_get_func_name()} --term_handler=return0"
     launcher_cmd = (
         f"ft_launcher --monitor-interval=1 {FT_ARGS} --nproc-per-node={WORLD_SIZE} {cmd_to_run}"
@@ -202,7 +215,7 @@ def test_launcher_sigterm_graceful_exit(tmp_dir):
     assert "ALL RANKS STARTED" in output
     assert "SIGTERM SENT TO LAUNCHER" in output
     assert "RANK GOT SIGTERM: RETURN0" in output
-    assert ret_code == 0
+    assert ret_code == 128 + signal.SIGTERM
 
 
 def test_launcher_sigterm_ignored(tmp_dir):
@@ -215,7 +228,7 @@ def test_launcher_sigterm_ignored(tmp_dir):
     assert "ALL RANKS STARTED" in output
     assert "SIGTERM SENT TO LAUNCHER" in output
     assert "RANK GOT SIGTERM: IGNORED" in output
-    assert ret_code == 1
+    assert ret_code == 128 + signal.SIGTERM
 
 
 def test_ranks_restart(tmp_dir):
@@ -399,6 +412,30 @@ class TestLauncherRunBehavior(unittest.TestCase):
 
         self.assertIsNone(result)
         spec.rdzv_handler.is_shutdown_due_to_failure.assert_called_once_with()
+
+    def test_run_reports_the_cycle_end_when_the_rendezvous_store_is_lost(self):
+        """The store host ended the job while this launcher's workers still ran: its
+        monitor loop's store read fails, and it reports the cycle as following the peer."""
+        import torch
+
+        from nvidia_resiliency_ext.fault_tolerance.launcher import LocalElasticAgent
+
+        agent = LocalElasticAgent(
+            spec=_make_agent_spec(rdzv_round=3),
+            fault_tol_cfg=self.fault_tol_cfg,
+            logs_specs=self.logs_specs,
+        )
+        lost = torch.distributed.DistNetworkError("Failed to recv, got 0 bytes.")
+
+        with (
+            patch.object(agent, '_invoke_run', side_effect=lost),
+            patch.object(agent, '_shutdown'),
+            patch.object(agent, '_report_cycle_end_on_exit') as report,
+        ):
+            with self.assertRaises(torch.distributed.DistNetworkError):
+                agent.run()
+
+        report.assert_called_once_with(pb.CycleEndReasonWorkerTerminatedDueToPeer)
 
     def test_run_failure_shutdown_raises_terminal_worker_group_failure(self):
         """A graceful rendezvous exception becomes failure when the store says why."""
@@ -690,6 +727,175 @@ def _healthy_agent(fault_tol_cfg, logs_specs, **rdzv_overrides):
     return agent
 
 
+class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
+    """When the job ends, each launcher publishes its end report before the shutdown key.
+
+    The shutdown key ends nvrx-control and its CycleAnalyzer, so an end report published
+    after it can be lost.
+    """
+
+    def setUp(self):
+        self.fault_tol_cfg = FaultToleranceConfig()
+        self.logs_specs = MagicMock()
+        self.logs_specs.get_cycle_log_file.return_value = "/path/to/cycle_0.log"
+
+    def _run(self, agent, monitor_state, **agent_patches):
+        """Run the monitor loop once; return the order of the calls that end the job."""
+        from nvidia_resiliency_ext.fault_tolerance import launcher
+
+        calls = MagicMock()
+        agent._publish_cycle_end_report = calls.publish
+        calls.attach_mock(agent._worker_group.spec.rdzv_handler.signal_no_restart, "signal")
+        with contextlib.ExitStack() as stack:
+            for name in ("_stop_workers", "_exit_barrier"):
+                stack.enter_context(patch.object(agent, name, getattr(calls, name)))
+            for name, value in agent_patches.items():
+                stack.enter_context(patch.object(agent, name, value))
+            stack.enter_context(patch.object(agent, '_initialize_workers'))
+            stack.enter_context(
+                patch.object(agent, '_monitor_workers', return_value=RunResult(state=monitor_state))
+            )
+            for name in ("record_profiling_event", "put_metric"):
+                stack.enter_context(patch.object(launcher, name))
+            stack.enter_context(patch.object(launcher.telemetry, 'mark'))
+            stack.enter_context(patch.object(launcher.time, 'sleep'))
+            with contextlib.suppress(launcher.NoRestartRequested):
+                agent._invoke_run_with_any_failed_policy()
+        return [name for name, _, _ in calls.mock_calls]
+
+    def test_completed_publishes_before_the_exit_barrier(self):
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+        order = self._run(agent, WorkerState.SUCCEEDED)
+        self.assertEqual(order, ["publish", "_exit_barrier"])
+
+    def test_attribution_stop_publishes_before_signalling_no_restart(self):
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs, attribution_stop_requested=True)
+        order = self._run(agent, WorkerState.HEALTHY)
+        self.assertEqual(order, ["publish", "signal", "_stop_workers"])
+
+    def test_no_progress_stop_publishes_before_signalling_no_restart(self):
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+        agent._progress_tracker = MagicMock()
+        agent._progress_tracker.should_terminate_early.return_value = True
+        order = self._run(agent, WorkerState.FAILED)
+        self.assertEqual(order, ["publish", "signal", "_stop_workers"])
+
+    def test_no_progress_stop_publishes_its_end_reason_with_what_was_detected(self):
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+        agent._progress_tracker = MagicMock()
+        agent._progress_tracker.should_terminate_early.return_value = True
+
+        def record(end_reason, failures=None):
+            agent._cycle_end_report = pb.NodeCycleEndReport(
+                end_reason=end_reason, detected_timestamp=123, exit_details='[{"rank":5}]'
+            )
+
+        published = []
+        self._run(
+            agent,
+            WorkerState.FAILED,
+            _record_cycle_end_report=record,
+            # A copy: the report as it was when published.
+            _publish_cycle_end_report=lambda wait=False: published.append(
+                pb.NodeCycleEndReport.FromString(agent._cycle_end_report.SerializeToString())
+            ),
+        )
+        (report,) = published
+        self.assertEqual(report.end_reason, pb.CycleEndReasonWorkerTerminatedDueToNoProgress)
+        self.assertEqual((report.detected_timestamp, report.exit_details), (123, '[{"rank":5}]'))
+
+    def test_no_progress_stop_keeps_due_to_peer_of_a_follower(self):
+        """A launcher that only followed a peer's restart is not reported as an observer."""
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+        agent._progress_tracker = MagicMock()
+        agent._progress_tracker.should_terminate_early.return_value = True
+
+        def record(end_reason, failures=None):
+            agent._cycle_end_report = pb.NodeCycleEndReport(
+                end_reason=pb.CycleEndReasonWorkerTerminatedDueToPeer, detected_timestamp=123
+            )
+
+        published = []
+        self._run(
+            agent,
+            WorkerState.FAILED,
+            _record_cycle_end_report=record,
+            _publish_cycle_end_report=lambda wait=False: published.append(
+                agent._cycle_end_report.end_reason
+            ),
+        )
+        self.assertEqual(published, [pb.CycleEndReasonWorkerTerminatedDueToPeer])
+
+    def test_exhausted_restarts_publish_before_stopping_the_workers(self):
+        """launch_agent writes the shutdown key after this returns."""
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+        order = self._run(
+            agent, WorkerState.FAILED, _handle_restart_decision=MagicMock(return_value=False)
+        )
+        self.assertEqual(order, ["publish", "_stop_workers"])
+
+    def test_peer_restart_without_restarts_left_publishes_before_stopping_the_workers(self):
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs, is_next_round_open=True)
+        order = self._run(
+            agent, WorkerState.HEALTHY, _handle_restart_decision=MagicMock(return_value=False)
+        )
+        self.assertEqual(order, ["publish", "_stop_workers"])
+
+    def test_peer_no_restart_publishes_before_stopping_the_workers(self):
+        agent = _healthy_agent(
+            self.fault_tol_cfg,
+            self.logs_specs,
+            is_next_round_open=True,
+            no_restart_reason=RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
+        )
+        order = self._run(agent, WorkerState.HEALTHY)
+        self.assertEqual(order, ["publish", "_stop_workers"])
+
+    def _published_end_reason(self, no_restart_reason):
+        """The end reason of the end report a healthy launcher publishes when a peer, or
+        the job-controller, opened the next round with `no_restart_reason`."""
+        agent = _healthy_agent(
+            self.fault_tol_cfg,
+            self.logs_specs,
+            is_next_round_open=True,
+            no_restart_reason=no_restart_reason,
+        )
+
+        def record(end_reason, failures=None):
+            agent._cycle_end_report = pb.NodeCycleEndReport(
+                end_reason=end_reason, detected_timestamp=123
+            )
+
+        published = []
+        self._run(
+            agent,
+            WorkerState.HEALTHY,
+            _record_cycle_end_report=record,
+            # A copy: the report as it was when published.
+            _publish_cycle_end_report=lambda wait=False: published.append(
+                pb.NodeCycleEndReport.FromString(agent._cycle_end_report.SerializeToString())
+            ),
+        )
+        (report,) = published
+        self.assertEqual(report.detected_timestamp, 123)  # kept from the recording
+        return report.end_reason
+
+    def test_an_attribution_stop_is_published_as_its_cause(self):
+        """Under supervised control the job-controller latches the STOP, so no launcher
+        records it itself: the launchers that follow it report the cause."""
+        self.assertEqual(
+            self._published_end_reason(RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP),
+            pb.CycleEndReasonWorkerTerminatedByAttribution,
+        )
+
+    def test_a_peer_no_progress_stop_is_published_as_following_the_peer(self):
+        """The launcher that found no progress reports it; the others follow it."""
+        self.assertEqual(
+            self._published_end_reason(RDZV_SHUTDOWN_REASON_NO_PROGRESS),
+            pb.CycleEndReasonWorkerTerminatedDueToPeer,
+        )
+
+
 class TestNoRestartTermination(unittest.TestCase):
     """The monitor loop consumes a latched STOP verdict and ends the job."""
 
@@ -855,7 +1061,7 @@ class TestNoRestartTermination(unittest.TestCase):
 
 
 def test_no_restart_exit_code_default_is_outside_reserved_ranges():
-    """Downstream tooling keys on this code to tell "do not requeue" from a failure."""
+    """Distinguish a terminal decision for this generation from an ordinary failure."""
     assert DEFAULT_NO_RESTART_EXIT_CODE == 93
     assert DEFAULT_NO_RESTART_EXIT_CODE not in (0, 1, 2, 255)
     assert not 64 <= DEFAULT_NO_RESTART_EXIT_CODE <= 78
@@ -928,6 +1134,42 @@ def test_segment_health_check_dir_is_passed_to_rendezvous(tmp_path):
 
     assert config.fault_tol_cfg.segment_health_check_dir == str(tmp_path)
     assert config.rdzv_configs["segment_health_check_dir"] == str(tmp_path)
+
+
+def test_end_reports_without_log_server_warns(caplog, capture_nvrx_logs):
+    """End reports are on with cycle info, but travel only on the gRPC data record stream."""
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    args = launcher.get_args_parser().parse_args(["--ft-cycle-info-dir", "/nvrx", "train.py"])
+
+    with (
+        patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}),
+        caplog.at_level(logging.WARNING, logger=launcher.logger.name),
+    ):
+        launcher.config_from_args(args)
+
+    assert "Cycle end reports are not gathered" in caplog.text
+
+
+def test_standalone_ignores_cycle_info_dir(caplog, capture_nvrx_logs):
+    """Standalone starts no control process, so no CycleAnalyzer writes the cycle info."""
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    args = launcher.get_args_parser().parse_args(
+        ["--standalone", "--ft-cycle-info-dir", "/nvrx", "train.py"]
+    )
+
+    with (
+        patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}),
+        caplog.at_level(logging.WARNING, logger=launcher.logger.name),
+    ):
+        config, _, _ = launcher.config_from_args(args)
+
+    assert config.fault_tol_cfg.cycle_info_dir is None
+    assert not config.fault_tol_cfg.is_cycle_info_enabled
+    assert "--ft-cycle-info-dir is ignored with --standalone" in caplog.text
+    # Disabled, so the end-reports warning does not fire as well.
+    assert "Cycle end reports are not gathered" not in caplog.text
 
 
 def test_segment_health_check_dir_must_be_absolute():
@@ -1022,38 +1264,20 @@ def test_log_funnel_ports_from_launcher_args_rejects_negative():
         )
 
 
-def test_grpc_log_server_log_prefix_resolution(tmp_path):
-    from types import SimpleNamespace
-
-    from nvidia_resiliency_ext.fault_tolerance.launcher import _resolve_grpc_log_server_log_prefix
-
-    assert _resolve_grpc_log_server_log_prefix(
-        SimpleNamespace(
-            ft_log_server_log_prefix=str(tmp_path / "explicit"),
-            ft_nvrx_logfile=str(tmp_path / "nvrx.log"),
-            ft_per_cycle_applog_prefix=str(tmp_path / "app.log"),
-        )
-    ) == str(tmp_path / "explicit")
-    assert _resolve_grpc_log_server_log_prefix(
-        SimpleNamespace(
-            ft_log_server_log_prefix=None,
-            ft_nvrx_logfile=str(tmp_path / "nvrx.log"),
-            ft_per_cycle_applog_prefix=str(tmp_path / "app.log"),
-        )
-    ) == str(tmp_path / "nvrx_grpc")
-    assert _resolve_grpc_log_server_log_prefix(
-        SimpleNamespace(
-            ft_log_server_log_prefix=None,
-            ft_nvrx_logfile=None,
-            ft_per_cycle_applog_prefix=str(tmp_path / "app.log"),
-        )
-    ) == str(tmp_path / "app_grpc")
-
-
-def test_start_grpc_log_servers_uses_prefix_for_root_and_leaf_logs(tmp_path):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("option", ["--ft-log-server-log-prefix", "--ft_log_server_log_prefix"])
+def test_removed_grpc_process_log_prefix_is_rejected(option, tmp_path):
     from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    with pytest.raises(SystemExit) as exc:
+        launcher.parse_args([f"{option}={tmp_path}/grpc", "train.py"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("levels", [1, 2])
+def test_start_grpc_log_servers_captures_root_and_leaf_pipes(tmp_path, levels):
+    from types import SimpleNamespace
+
+    from nvidia_resiliency_ext.fault_tolerance import log_funnel
 
     class FakePopen:
         next_pid = 1000
@@ -1063,6 +1287,7 @@ def test_start_grpc_log_servers_uses_prefix_for_root_and_leaf_logs(tmp_path):
             self.kwargs = kwargs
             self.pid = FakePopen.next_pid
             FakePopen.next_pid += 1
+            self.stdout = object()
 
         def kill(self):
             pass
@@ -1078,34 +1303,68 @@ def test_start_grpc_log_servers_uses_prefix_for_root_and_leaf_logs(tmp_path):
         ft_log_leaf_max_queue_chunks=-1,
         ft_per_cycle_applog_prefix=str(applog_dir / "train.log"),
         ft_nvrx_logfile=None,
-        ft_log_server_log_prefix=None,
     )
-    log_dir = tmp_path / "missing" / "logs"
-    log_prefix = str(log_dir / "grpc_diag")
-    ports = launcher.LogFunnelPorts(base_port=50051, first_level_count=2)
+    ports = log_funnel.LogFunnelPorts(base_port=50051, first_level_count=levels)
+    capture = MagicMock()
 
-    with patch.object(launcher.subprocess, "Popen", FakePopen):
-        procs = launcher._start_grpc_log_servers(args, log_prefix, ports)
+    with patch.object(log_funnel.subprocess, "Popen", FakePopen):
+        procs = log_funnel._start_grpc_log_servers(args, ports, capture=capture)
 
-    assert len(procs) == 3
-    assert log_dir.is_dir()
-    assert (log_dir / "grpc_diag_root.log").is_file()
-    assert (log_dir / "grpc_diag_leaf_0.log").is_file()
-    assert (log_dir / "grpc_diag_leaf_1.log").is_file()
+    assert len(procs) == (1 if levels == 1 else 3)
+    assert [call.args[0] for call in capture.attach.call_args_list] == [p.stdout for p in procs]
+    assert not list(tmp_path.rglob("*_root.log"))
+    assert not list(tmp_path.rglob("*_leaf_*.log"))
 
     # Every spawned server must be confined to the configured log directory: these bind
     # unauthenticated ports and write to a path chosen by the client on each chunk.
     for proc in procs:
+        assert proc.kwargs["stdout"] == subprocess.PIPE
+        assert proc.kwargs["stderr"] == subprocess.STDOUT
         cmd = proc.args[0]
         roots = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--allowed-root"]
         assert roots == [os.path.realpath(str(applog_dir))], cmd
+    # No analyzer address given: no server forwards cycle records.
+    assert all("--cycle-analyzer-address" not in proc.args[0] for proc in procs)
+
+
+@pytest.mark.parametrize("first_level_count", [1, 2], ids=["root_only", "root_and_leaves"])
+def test_start_grpc_log_servers_gives_the_analyzer_address_to_the_root_only(
+    tmp_path, first_level_count
+):
+    from types import SimpleNamespace
+
+    from nvidia_resiliency_ext.fault_tolerance import log_funnel
+
+    applog_dir = tmp_path / "applogs"
+    applog_dir.mkdir()
+    args = SimpleNamespace(
+        nnodes="2",
+        ft_log_server_graceful_shutdown_timeout=60.0,
+        ft_log_leaf_max_queue_chunks=-1,
+        ft_per_cycle_applog_prefix=str(applog_dir / "train.log"),
+        ft_nvrx_logfile=None,
+    )
+    ports = log_funnel.LogFunnelPorts(base_port=50051, first_level_count=first_level_count)
+
+    with patch.object(log_funnel.subprocess, "Popen") as popen:
+        log_funnel._start_grpc_log_servers(
+            args, ports, capture=MagicMock(), cycle_analyzer_address="unix:/tmp/a.sock"
+        )
+
+    commands = [c.args[0] for c in popen.call_args_list]
+    with_address = [cmd for cmd in commands if "--cycle-analyzer-address" in cmd]
+    assert len(with_address) == 1  # the root
+    assert "grpc_log_server" in " ".join(with_address[0])
+    assert "grpc_log_leaf_server" not in " ".join(with_address[0])
+    index = with_address[0].index("--cycle-analyzer-address")
+    assert with_address[0][index + 1] == "unix:/tmp/a.sock"
 
 
 def test_start_grpc_log_servers_requires_resolvable_allowed_roots(tmp_path):
     """Refuse to start unconfined rather than accept client-chosen write destinations."""
     from types import SimpleNamespace
 
-    from nvidia_resiliency_ext.fault_tolerance import launcher
+    from nvidia_resiliency_ext.fault_tolerance import log_funnel
 
     class FakePopen:
         def __init__(self, *args, **kwargs):
@@ -1117,14 +1376,11 @@ def test_start_grpc_log_servers_requires_resolvable_allowed_roots(tmp_path):
         ft_log_leaf_max_queue_chunks=-1,
         ft_per_cycle_applog_prefix=None,
         ft_nvrx_logfile=None,
-        ft_log_server_log_prefix=None,
     )
-    ports = launcher.LogFunnelPorts(base_port=50051, first_level_count=1)
+    ports = log_funnel.LogFunnelPorts(base_port=50051, first_level_count=1)
 
-    with patch.object(launcher.subprocess, "Popen", FakePopen):
-        # Failure is reported by returning no processes; the caller then disables gRPC
-        # log aggregation and falls back to direct file writing.
-        assert launcher._start_grpc_log_servers(args, str(tmp_path / "grpc_diag"), ports) == []
+    with patch.object(log_funnel.subprocess, "Popen", FakePopen):
+        assert log_funnel._start_grpc_log_servers(args, ports, capture=MagicMock()) == []
 
 
 def test_managed_attribution_listen_port_rejects_log_funnel_overlap():
@@ -1179,7 +1435,7 @@ def test_non_host_launcher_routes_logs_to_rendezvous_host_and_skips_host_service
         patch.object(launcher, "PipeBasedLogsSpecs", FakePipeBasedLogsSpecs),
         patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}),
         patch.object(
-            launcher,
+            log_funnel,
             "_start_grpc_log_servers",
             side_effect=AssertionError("compute launcher must not start gRPC servers"),
         ),
@@ -1236,7 +1492,7 @@ def test_same_node_external_control_honors_is_host_false(tmp_path):
         patch.object(launcher, "PipeBasedLogsSpecs", FakePipeBasedLogsSpecs),
         patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}),
         patch.object(
-            launcher,
+            log_funnel,
             "_start_grpc_log_servers",
             side_effect=AssertionError("compute launcher must not start gRPC servers"),
         ),
@@ -1255,7 +1511,8 @@ def test_same_node_external_control_honors_is_host_false(tmp_path):
     assert config.logs_specs.grpc_server_address == "127.0.0.1:50051"
 
 
-def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path):
+@pytest.mark.parametrize("is_control_host_agent", [False, True])
+def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path, is_control_host_agent):
     from nvidia_resiliency_ext.fault_tolerance import launcher
 
     class FakePipeBasedLogsSpecs:
@@ -1268,6 +1525,7 @@ def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path):
             node_id=None,
         ):
             self.grpc_server_address = grpc_server_address
+            self.launcher_log_file = launcher_log_file
 
     parser = launcher.get_args_parser()
     args = parser.parse_args(
@@ -1283,6 +1541,7 @@ def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path):
             "train.py",
         ]
     )
+    args._is_control_host_agent = is_control_host_agent
     assert args.ft_enable_log_server is None
 
     with (
@@ -1290,7 +1549,7 @@ def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path):
         patch.object(launcher, "PipeBasedLogsSpecs", FakePipeBasedLogsSpecs),
         patch.object(launcher.LocalElasticAgent, "setup_rank_monitors_early", return_value={}),
         patch.object(
-            launcher,
+            log_funnel,
             "_start_grpc_log_servers",
             side_effect=AssertionError("compute launcher must not start gRPC servers"),
         ),
@@ -1299,6 +1558,8 @@ def test_nvrx_logfile_auto_enables_grpc_routing_to_rendezvous_host(tmp_path):
 
     assert args.ft_enable_log_server is True
     assert config.logs_specs.grpc_server_address == "control.host:50051"
+    assert config.logs_specs.launcher_log_file == str(tmp_path / "nvrx_agent.log")
+    assert args.ft_nvrx_logfile == str(tmp_path / "nvrx.log")
 
 
 def _managed_attribution_args(launcher, tmp_path):
@@ -1323,7 +1584,7 @@ def _managed_attribution_args(launcher, tmp_path):
     )
 
 
-def test_store_host_writes_attribution_startup_failure_to_nvrx_log(tmp_path):
+def test_store_host_writes_attribution_startup_failure_to_agent_log(tmp_path):
     from nvidia_resiliency_ext.fault_tolerance import launcher
 
     args = _managed_attribution_args(launcher, tmp_path)
@@ -1332,11 +1593,12 @@ def test_store_host_writes_attribution_startup_failure_to_nvrx_log(tmp_path):
         patch.object(launcher, "_matches_machine_hostname", return_value=True),
         pytest.raises(ValueError, match="is not a file"),
     ):
-        launcher.config_from_args(args, launcher_log_file=args.ft_nvrx_logfile)
+        launcher.config_from_args(args)
 
-    record = (tmp_path / "nvrx.log").read_text(encoding="utf-8")
+    record = (tmp_path / "nvrx_agent.log").read_text(encoding="utf-8")
     assert "managed attribution service LLM API key file is not a file" in record
     assert "Agent's exit code = 1" in record
+    assert not (tmp_path / "nvrx.log").exists()
 
 
 def test_non_store_host_does_not_write_attribution_startup_failure(tmp_path):
@@ -1352,9 +1614,10 @@ def test_non_store_host_does_not_write_attribution_startup_failure(tmp_path):
         ),
         pytest.raises(ValueError, match="bad attribution config"),
     ):
-        launcher.config_from_args(args, launcher_log_file=args.ft_nvrx_logfile)
+        launcher.config_from_args(args)
 
     assert not (tmp_path / "nvrx.log").exists()
+    assert not (tmp_path / "nvrx_agent.log").exists()
 
 
 def test_attribution_startup_log_failure_does_not_mask_original_error(tmp_path):
@@ -1373,7 +1636,7 @@ def test_attribution_startup_log_failure_does_not_mask_original_error(tmp_path):
         patch("builtins.open", side_effect=OSError("network filesystem unavailable")),
         pytest.raises(ValueError) as exc_info,
     ):
-        launcher.config_from_args(args, launcher_log_file=args.ft_nvrx_logfile)
+        launcher.config_from_args(args)
 
     assert exc_info.value is original_error
 
@@ -1402,26 +1665,64 @@ def _make_launch_agent_config(**overrides):
         workers_stop_timeout=1,
         restart_policy="any-failed",
         rank_monitors={},
+        log_server_address=None,
     )
     values.update(overrides)
     return SimpleNamespace(**values)
 
 
-def test_shutdown_cycle_info_reporter_safely_logs_reporter_exception(caplog, capture_nvrx_logs):
-    from types import SimpleNamespace
+def _pipe_logs_specs():
+    """A PipeBasedLogsSpecs stand-in: only the methods the end report publisher uses."""
+    from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import PipeBasedLogsSpecs
 
+    return MagicMock(spec=PipeBasedLogsSpecs)
+
+
+@pytest.mark.parametrize(
+    ("cycle_info_dir", "log_server_address", "pipe_logs"),
+    [
+        (None, "localhost:50051", True),
+        ("/nvrx", None, True),
+        ("/nvrx", "localhost:50051", False),
+    ],
+    ids=["no_cycle_info_dir", "no_log_server", "no_pipe_based_logs"],
+)
+def test_no_cycle_info_publisher_without_cycle_info_and_the_log_stream(
+    cycle_info_dir, log_server_address, pipe_logs
+):
     from nvidia_resiliency_ext.fault_tolerance import launcher
 
-    reporter_error = RuntimeError("reporter failed")
-    rdzv_handler = SimpleNamespace(
-        shutdown_cycle_info_reporter=MagicMock(side_effect=reporter_error)
+    config = _make_launch_agent_config(
+        fault_tol_cfg=FaultToleranceConfig(cycle_info_dir=cycle_info_dir),
+        log_server_address=log_server_address,
+    )
+    if pipe_logs:
+        config.logs_specs = _pipe_logs_specs()
+    assert launcher._create_cycle_info_publisher(config) is None
+
+
+def test_cycle_info_publisher_publishes_on_the_log_stream():
+    """No channel of its own: the end reports are records of the launcher's data record stream."""
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    logs_specs = _pipe_logs_specs()
+    logs_specs.publish_record.return_value = True
+    logs_specs.wait_for_records.return_value = True
+    config = _make_launch_agent_config(
+        fault_tol_cfg=FaultToleranceConfig(cycle_info_dir="/nvrx"),
+        log_server_address="head:50051",
+        logs_specs=logs_specs,
     )
 
-    with caplog.at_level(logging.WARNING, logger=launcher.logger.name):
-        launcher._shutdown_cycle_info_reporter_safely(rdzv_handler)
+    publisher = launcher._create_cycle_info_publisher(config)
 
-    rdzv_handler.shutdown_cycle_info_reporter.assert_called_once_with()
-    assert "Failed to shut down cycle info reporter" in caplog.text
+    assert isinstance(publisher, launcher.LogStreamEndReportPublisher)
+    report = pb.NodeCycleEndReport(cycle_number=3, node_id="node0")
+    assert publisher.publish_end_report(report)
+    (record,) = logs_specs.publish_record.call_args.args
+    assert record.node_cycle_end_report == report
+    assert publisher.flush(1.5)
+    logs_specs.wait_for_records.assert_called_once_with(1.5)
 
 
 @pytest.mark.parametrize("is_job_array", [False, True])
@@ -1455,7 +1756,6 @@ def test_launch_agent_unhealthy_node_exits_failure_without_rdzv_shutdown(is_job_
 
     rdzv_handler.shutdown.assert_not_called()
     rdzv_handler.shutdown_due_to_failure.assert_not_called()
-    rdzv_handler.shutdown_cycle_info_reporter.assert_called_once()
 
 
 def test_launch_agent_standby_exit_does_not_shutdown_rendezvous():
@@ -1686,7 +1986,8 @@ def test_launch_agent_failed_result_shuts_down_when_event_recording_fails():
     rdzv_handler.shutdown.assert_not_called()
 
 
-def test_launch_agent_signal_exception_without_rank_failure_exits_normally():
+@pytest.mark.parametrize("is_control_host_agent", [False, True])
+def test_launch_agent_signal_exception_without_rank_failure(is_control_host_agent):
     from types import SimpleNamespace
 
     from torch.distributed.elastic.multiprocessing import SignalException
@@ -1704,7 +2005,9 @@ def test_launch_agent_signal_exception_without_rank_failure_exits_normally():
     agent._rdzv_handler = rdzv_handler
     agent.any_rank_failed.return_value = False
 
-    config = _make_launch_agent_config(fault_tol_cfg=FaultToleranceConfig())
+    config = _make_launch_agent_config(
+        fault_tol_cfg=FaultToleranceConfig(), is_control_host_agent=is_control_host_agent
+    )
 
     with (
         patch.object(launcher, "_get_addr_and_port", return_value=("host", 29500)),
@@ -1715,10 +2018,15 @@ def test_launch_agent_signal_exception_without_rank_failure_exits_normally():
         patch.object(launcher.metrics, "initialize_metrics"),
         patch.object(launcher.events, "record") as record_event,
     ):
-        result = launcher.launch_agent(config, "train.py", [])
+        if is_control_host_agent:
+            with pytest.raises(SignalException):
+                launcher.launch_agent(config, "train.py", [])
+        else:
+            result = launcher.launch_agent(config, "train.py", [])
+            assert result is None
 
-    assert result is None
-    agent.any_rank_failed.assert_called_once_with()
+    if not is_control_host_agent:
+        agent.any_rank_failed.assert_called_once_with()
     record_event.assert_called_once_with(agent.get_event_failed.return_value)
     rdzv_handler.shutdown.assert_not_called()
     rdzv_handler.shutdown_due_to_failure.assert_not_called()
@@ -1771,7 +2079,6 @@ class TestLauncherAllowedRoots:
         base = dict(
             ft_per_cycle_applog_prefix=None,
             ft_nvrx_logfile=None,
-            ft_log_server_log_prefix=None,
         )
         base.update(kwargs)
         return Namespace(**base)
@@ -1834,10 +2141,7 @@ class TestLauncherAllowedRoots:
         cycle_log = str(logdir / "train_cycle0.log")
         assert resolve_under_allowed_roots(cycle_log, [roots]) == cycle_log
 
-    def test_server_own_log_dir_is_not_an_allowed_root(self, tmp_path):
-        """`_root.log`/`_leaf_N.log` are written by the launcher redirecting each
-        subprocess's stdout/stderr, never through a LogChunk, so that directory must not
-        be exposed to gRPC clients."""
+    def test_unrelated_directory_is_not_an_allowed_root(self, tmp_path):
         from nvidia_resiliency_ext.fault_tolerance.launcher import _resolve_grpc_log_allowed_roots
 
         applog_dir = tmp_path / "applogs"
@@ -1845,7 +2149,6 @@ class TestLauncherAllowedRoots:
         roots = _resolve_grpc_log_allowed_roots(
             self._args(
                 ft_per_cycle_applog_prefix=str(applog_dir / "train.log"),
-                ft_log_server_log_prefix=str(srv_dir / "grpc"),
             )
         )
         assert roots == [os.path.realpath(str(applog_dir))]
@@ -1996,3 +2299,438 @@ class TestCycleTelemetry:
         env = start.call_args.kwargs["envs"][0]
         assert env["TORCHELASTIC_RESTART_COUNT"] == "4"
         agent._send_cycle_to_rank_monitors.assert_called_once_with(4)
+        # The launcher runs workers in cycle 4, so it reports how cycle 4 ends.
+        assert agent._workers_cycle == 4
+
+
+def _end_report_agent(cycle_info_dir="/cycle_infos"):
+    """Agent with just the state _record_cycle_end_report reads; two workers, global ranks 4
+    and 5."""
+    agent = launcher.LocalElasticAgent.__new__(launcher.LocalElasticAgent)
+    agent._ft_cfg = FaultToleranceConfig(cycle_info_dir=cycle_info_dir)
+    agent._node_id = "node0"
+    agent._worker_group = MagicMock()
+    agent._worker_group.workers = [
+        MagicMock(global_rank=4 + i, local_rank=i, id=100 + i) for i in range(2)
+    ]
+    agent._cycle_end_report = None
+    agent._cycle_end_report_published = False
+    agent._cycle_info_publisher = None
+    agent._workers_cycle = 3  # it runs workers in the current cycle
+    agent._timeout_stops_lock = threading.Lock()
+    agent._get_global_cycle_number = MagicMock(return_value=3)
+    agent._collect_rank_monitor_timeouts = MagicMock(return_value={})
+    return agent
+
+
+class TestReportCycleEndOnExit:
+    """A launcher that loses the rendezvous store (its host ended the job while this
+    launcher's workers still ran) still reports how its last cycle ended."""
+
+    @pytest.fixture(autouse=True)
+    def _job_env(self, monkeypatch):
+        monkeypatch.setenv("SLURM_JOB_ID", "1234")
+        monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+
+    @staticmethod
+    def _agent():
+        agent = _end_report_agent()
+        agent._cycle_info_publisher = MagicMock()
+        agent._cycle_info_publisher.publish_end_report.return_value = True
+        return agent
+
+    def _published(self, agent):
+        return [c.args[0] for c in agent._cycle_info_publisher.publish_end_report.call_args_list]
+
+    def test_without_a_report_one_following_the_peer_is_recorded_and_queued(self):
+        agent = self._agent()
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        (report,) = self._published(agent)
+        assert report.cycle_number == 3
+        assert report.end_reason == pb.CycleEndReasonWorkerTerminatedDueToPeer
+        # Queued, not waited for: the data record stream is drained at exit.
+        agent._cycle_info_publisher.flush.assert_not_called()
+
+    def test_a_recorded_report_not_yet_published_is_published_as_recorded(self):
+        agent = self._agent()
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed)
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        (report,) = self._published(agent)
+        assert report.end_reason == pb.CycleEndReasonWorkerFailed
+
+    def test_a_published_report_is_not_sent_again(self):
+        agent = self._agent()
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed)
+        agent._publish_cycle_end_report()
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert len(self._published(agent)) == 1
+
+    def test_a_report_of_an_earlier_cycle_is_replaced(self):
+        agent = self._agent()
+        agent._get_global_cycle_number.return_value = 2
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed)
+        agent._publish_cycle_end_report()
+        agent._get_global_cycle_number.return_value = 3
+
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert [(r.cycle_number, r.end_reason) for r in self._published(agent)] == [
+            (2, pb.CycleEndReasonWorkerFailed),
+            (3, pb.CycleEndReasonWorkerTerminatedDueToPeer),
+        ]
+
+    def test_a_launcher_that_never_ran_workers_reports_nothing(self):
+        """A hot spare whose round is still the running cycle: its report would count
+        toward the cycle's active launchers at the analyzer."""
+        agent = self._agent()
+        agent._workers_cycle = None
+
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert self._published(agent) == []
+        assert agent._cycle_end_report is None
+
+    def test_a_launcher_that_ran_workers_only_in_an_earlier_cycle_reports_nothing(self):
+        """E.g. it was active in cycle 2, then standby in cycle 3."""
+        agent = self._agent()
+        agent._workers_cycle = 2
+
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert self._published(agent) == []
+
+
+class TestRecordCycleEndReport:
+    @pytest.fixture(autouse=True)
+    def _job_env(self, monkeypatch):
+        monkeypatch.setenv("SLURM_JOB_ID", "1234")
+        monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+
+    def test_without_cycle_info_records_nothing(self):
+        agent = _end_report_agent(cycle_info_dir=None)
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed, {5: MagicMock(exitcode=1)})
+        assert agent._cycle_end_report is None
+        agent._collect_rank_monitor_timeouts.assert_not_called()
+
+    def test_completed_cycle_does_not_collect_monitor_timeouts(self):
+        agent = _end_report_agent()
+        with patch.object(launcher, "now_ms", return_value=1_700_000_000_123):
+            agent._record_cycle_end_report(pb.CycleEndReasonWorkerCompleted)
+
+        report = agent._cycle_end_report
+        # From the Slurm environment, like the cycle info file names.
+        assert (report.job_id, report.attempt_index) == (
+            launcher._cycle_info_job_id_from_env(),
+            2,
+        )
+        assert (report.cycle_number, report.node_id, report.end_reason) == (
+            3,
+            "node0",
+            pb.CycleEndReasonWorkerCompleted,
+        )
+        assert (report.detected_timestamp, report.exit_details) == (1_700_000_000_123, "")
+        agent._collect_rank_monitor_timeouts.assert_not_called()
+
+    def test_launchers_that_may_share_a_host_report_with_their_pid(self, monkeypatch):
+        monkeypatch.setenv("NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE", "1")
+        agent = _end_report_agent()
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerCompleted)
+        assert agent._cycle_end_report.node_id == f"node0_{os.getpid()}"
+
+    def test_failures_are_described_with_monitor_timeouts(self):
+        agent = _end_report_agent()
+        failures = {5: MagicMock(exitcode=-9)}
+        agent._collect_rank_monitor_timeouts.return_value = {
+            5: RankTimeout(TimeoutKind.SECTION, ("step",))
+        }
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed, failures)
+
+        agent._collect_rank_monitor_timeouts.assert_called_once_with(3, failures)
+        report = agent._cycle_end_report
+        assert report.end_reason == pb.CycleEndReasonWorkerTerminatedByRankMonitor
+        assert json.loads(report.exit_details) == [
+            {
+                "rank": 5,
+                "local_rank": 1,
+                "pid": 101,
+                "end": "stopped_by_rank_monitor",
+                "exitcode": -9,
+                "timeout": "section",
+                "sections": ["step"],
+            }
+        ]
+
+    def test_failure_does_not_interrupt_the_caller(self):
+        agent = _end_report_agent()
+        agent._cycle_end_report = MagicMock()  # stale record from an earlier cycle
+        agent._collect_rank_monitor_timeouts.side_effect = RuntimeError("boom")
+        with patch.object(launcher, "logger"):
+            agent._record_cycle_end_report(
+                pb.CycleEndReasonWorkerFailed, {5: MagicMock(exitcode=1)}
+            )
+        assert agent._cycle_end_report is None
+
+    def test_termination_signal_propagates(self):
+        agent = _end_report_agent()
+        agent._collect_rank_monitor_timeouts.side_effect = launcher.SignalException(
+            "terminated", signal.SIGTERM
+        )
+        with pytest.raises(launcher.SignalException):
+            agent._record_cycle_end_report(
+                pb.CycleEndReasonWorkerFailed, {5: MagicMock(exitcode=1)}
+            )
+
+
+class TestCollectRankMonitorTimeouts:
+    """The main thread reads the timeout stops the listener thread received."""
+
+    TIMEOUT = RankTimeout(TimeoutKind.SECTION, ("step",))
+
+    @pytest.fixture
+    def agent(self):
+        """End report agent; workers 4 and 5 run as pids 100 and 101 on local ranks 0 and 1."""
+        agent = _end_report_agent()
+        del agent._collect_rank_monitor_timeouts  # the real method, not _end_report_agent's mock
+        agent._timeout_stops = {}
+        return agent
+
+    def test_timeout_stop_of_an_exited_worker_is_collected(self, agent):
+        agent._handle_rank_monitor_msg(1, TimeoutStopMsg(3, 101, self.TIMEOUT))
+        failures = {4: MagicMock(exitcode=1), 5: MagicMock(exitcode=-9)}
+        assert agent._collect_rank_monitor_timeouts(3, failures) == {5: self.TIMEOUT}
+
+    def test_nothing_received_collects_nothing(self, agent):
+        assert agent._collect_rank_monitor_timeouts(3, {5: MagicMock()}) == {}
+
+    @pytest.mark.parametrize(
+        ("cycle", "pid", "failed_rank"),
+        [(2, 101, 5), (3, 999, 5), (3, 101, 4)],
+        ids=["earlier_cycle", "other_worker", "worker_did_not_exit"],
+    )
+    def test_timeout_stop_of_another_worker_or_cycle_is_ignored(
+        self, agent, cycle, pid, failed_rank
+    ):
+        agent._handle_rank_monitor_msg(1, TimeoutStopMsg(cycle, pid, self.TIMEOUT))
+        assert agent._collect_rank_monitor_timeouts(3, {failed_rank: MagicMock()}) == {}
+
+    def test_first_timeout_stop_of_a_cycle_is_kept(self, agent):
+        for timeout in (self.TIMEOUT, RankTimeout(TimeoutKind.HEARTBEAT)):
+            agent._handle_rank_monitor_msg(1, TimeoutStopMsg(3, 101, timeout))
+        assert agent._collect_rank_monitor_timeouts(3, {5: MagicMock()}) == {5: self.TIMEOUT}
+
+    def test_cycle_start_drops_the_stops_of_earlier_cycles(self, agent):
+        agent._rank_monitors = {}
+        agent._handle_rank_monitor_msg(1, TimeoutStopMsg(3, 101, self.TIMEOUT))
+        agent._send_cycle_to_rank_monitors(4)  # no monitors: sends nothing
+        assert agent._timeout_stops == {}
+
+    def test_connect_records_the_socket_path(self):
+        agent = _end_report_agent()
+        agent._rank_monitors = {0: launcher.RankMonitorState(process=MagicMock(pid=77))}
+        agent._connect_to_rank_monitor(0, agent._rank_monitors[0].process)
+        assert agent._rank_monitors[0].socket_path.endswith("_ft_launcher77_to_rmon.socket")
+
+
+class TestRankMonitorListener:
+    """A background thread listens to the monitors' channels and records their timeout stops."""
+
+    TIMEOUT = RankTimeout(TimeoutKind.SECTION, ("step",))
+
+    @pytest.fixture
+    def agent(self):
+        """Agent with two monitors; connecting to monitor N connects to `agent.monitor_ends[N]`.
+
+        The listener opens the monitors' sockets by path; here each path names one end of a
+        socket pair, whose other end stands for the monitor.
+        """
+        agent = _end_report_agent()
+        agent._timeout_stops = {}
+        agent._rank_monitor_listener = None
+        agent._rank_monitor_loop = None
+        agent._rank_monitor_listen_task = None
+        agent._rank_monitors = {}
+        agent.monitor_ends = []
+        launcher_ends = {}
+        for local_rank in range(2):
+            monitor_end, launcher_end = socket.socketpair()
+            path = f"/monitor{local_rank}.socket"
+            launcher_ends[path] = launcher_end
+            agent._rank_monitors[local_rank] = launcher.RankMonitorState(
+                process=MagicMock(), socket_path=path
+            )
+            agent.monitor_ends.append(monitor_end)
+        real_open = asyncio.open_unix_connection
+
+        async def open_by_path(path):
+            return await real_open(sock=launcher_ends[path])
+
+        with (
+            patch.object(launcher.asyncio, "open_unix_connection", open_by_path),
+            patch.object(agent, "_connect_to_rank_monitor"),  # keep the test paths
+        ):
+            yield agent
+        if agent._rank_monitor_listener is not None:
+            agent._stop_rank_monitor_listener()
+        for end in agent.monitor_ends:
+            end.close()
+
+    @staticmethod
+    def _wait_for(condition, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            assert time.monotonic() < deadline, "timed out"
+            time.sleep(0.01)
+
+    @staticmethod
+    def _received(monitor_end):
+        """The first message the launcher sent on this channel (the LauncherChannelMsg marker)."""
+        data = monitor_end.recv(65536)
+        size = int.from_bytes(data[:4], "big")
+        return pickle.loads(data[4 : 4 + size])
+
+    def test_listener_marks_the_channel_and_records_timeout_stops(self, agent):
+        agent._setup_rank_monitor_connections()
+        for monitor_end in agent.monitor_ends:
+            assert isinstance(self._received(monitor_end), LauncherChannelMsg)
+
+        frame = encode_ipc_frame(TimeoutStopMsg(3, 101, self.TIMEOUT))
+        agent.monitor_ends[1].sendall(frame[:7])  # split across reads
+        agent.monitor_ends[1].sendall(frame[7:])
+        self._wait_for(lambda: 1 in agent._timeout_stops)
+        assert (agent._timeout_stops[1].cycle, agent._timeout_stops[1].timeout) == (3, self.TIMEOUT)
+
+    def test_closed_channel_is_logged_and_the_others_keep_listening(self, agent):
+        with patch.object(launcher, "logger") as logger:
+            agent._setup_rank_monitor_connections()
+            agent.monitor_ends[1].close()
+            self._wait_for(lambda: logger.warning.called)
+            agent.monitor_ends[0].sendall(encode_ipc_frame(TimeoutStopMsg(3, 100, self.TIMEOUT)))
+            self._wait_for(lambda: 0 in agent._timeout_stops)
+        assert "Lost the channel from rank monitor 1" in logger.warning.call_args.args[0]
+
+    def test_undecodable_message_stops_listening_to_that_monitor_and_is_logged(self, agent):
+        with patch.object(launcher, "logger") as logger:
+            agent._setup_rank_monitor_connections()
+            agent.monitor_ends[1].sendall(len(b"junk").to_bytes(4, "big") + b"junk")
+            self._wait_for(lambda: logger.error.called)
+        assert "Stopped listening to rank monitor 1" in logger.error.call_args.args[0]
+
+    def test_failed_connect_is_logged(self, agent):
+        async def refuse(path):
+            raise ConnectionRefusedError(path)
+
+        with patch.object(launcher.asyncio, "open_unix_connection", refuse):
+            with patch.object(launcher, "logger") as logger:
+                agent._setup_rank_monitor_connections()
+                agent._rank_monitor_listener.join(timeout=5)
+        assert logger.warning.call_count == 2  # one per monitor
+        assert not agent._rank_monitor_listener.is_alive()
+
+    def test_stop_ends_the_listener_thread(self, agent):
+        agent._setup_rank_monitor_connections()
+        thread = agent._rank_monitor_listener
+        assert thread.is_alive()
+        agent._stop_rank_monitor_listener()
+        assert not thread.is_alive()
+        assert agent._rank_monitor_loop.is_closed()
+
+
+class TestPublishCycleEndReport:
+    """The main thread queues the end report on the data record stream; it waits only when asked."""
+
+    @pytest.fixture
+    def agent(self):
+        agent = _end_report_agent()
+        agent._cycle_info_publisher = MagicMock()
+        agent._cycle_info_publisher.publish_end_report.return_value = True
+        agent._cycle_info_publisher.flush.return_value = True
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed, {5: MagicMock(exitcode=1)})
+        return agent
+
+    def test_end_report_is_queued_without_waiting(self, agent):
+        agent._publish_cycle_end_report()  # the restart path
+        agent._cycle_info_publisher.publish_end_report.assert_called_once_with(
+            agent._cycle_end_report
+        )
+        agent._cycle_info_publisher.flush.assert_not_called()
+
+    def test_wait_flushes_with_a_bound(self, agent):
+        agent._publish_cycle_end_report(wait=True)
+        agent._cycle_info_publisher.flush.assert_called_once_with(
+            launcher.CYCLE_END_REPORT_PUBLISH_WAIT_TIMEOUT
+        )
+
+    def test_report_not_sent_in_time_is_logged(self, agent):
+        agent._cycle_info_publisher.flush.return_value = False
+        with patch.object(launcher, "logger") as logger:
+            agent._publish_cycle_end_report(wait=True)
+        logger.warning.assert_called_once()
+
+    def test_no_wait_for_a_report_that_was_not_queued(self, agent):
+        agent._cycle_info_publisher.publish_end_report.return_value = False
+        agent._publish_cycle_end_report(wait=True)
+        agent._cycle_info_publisher.flush.assert_not_called()
+
+    def test_nothing_is_published_without_an_end_report_of_this_cycle(self, agent):
+        agent._get_global_cycle_number.return_value = 4  # recorded report is of cycle 3
+        agent._publish_cycle_end_report(wait=True)
+        agent._cycle_end_report = None  # end reports disabled, or recording failed
+        agent._publish_cycle_end_report(wait=True)
+        agent._cycle_info_publisher.publish_end_report.assert_not_called()
+
+    def test_nothing_is_published_without_a_publisher(self):
+        agent = _end_report_agent()
+        agent._cycle_info_publisher = None
+        agent._record_cycle_end_report(pb.CycleEndReasonWorkerFailed, {5: MagicMock(exitcode=1)})
+        agent._publish_cycle_end_report(wait=True)  # must not raise
+
+    @pytest.mark.parametrize("failing", ["publish_end_report", "flush"])
+    def test_a_termination_signal_while_publishing_reaches_run(self, agent, failing):
+        """A SIGTERM during the bounded wait (or the queueing) must not be taken for a
+        publishing failure: run() shuts the workers down on it."""
+        getattr(agent._cycle_info_publisher, failing).side_effect = launcher.SignalException(
+            "Process 1 got signal: 15", sigval=signal.SIGTERM
+        )
+        with pytest.raises(launcher.SignalException):
+            agent._publish_cycle_end_report(wait=True)
+
+    @pytest.mark.parametrize("failing", ["publish_end_report", "flush"])
+    def test_other_publishing_failures_are_logged_without_raising(self, agent, failing):
+        getattr(agent._cycle_info_publisher, failing).side_effect = RuntimeError("boom")
+        with patch.object(launcher, "logger") as logger:
+            agent._publish_cycle_end_report(wait=True)
+        logger.warning.assert_called_once()
+
+    @pytest.mark.parametrize("open_rendezvous", [True, False], ids=["failed", "peer_restart"])
+    def test_restart_publishes_after_opening_the_round_and_before_rejoining(self, open_rendezvous):
+        agent = launcher.LocalElasticAgent.__new__(launcher.LocalElasticAgent)
+        agent._progress_tracker = MagicMock()
+        agent._progress_tracker.should_terminate_early.return_value = False
+        agent._remaining_restarts = 1
+        agent._worker_group = MagicMock()
+        calls = MagicMock()
+        agent._open_rendezvous_for_restart = calls.open_rendezvous
+        agent._publish_cycle_end_report = calls.publish
+        agent._restart_workers = calls.restart
+
+        assert agent._handle_restart_decision(
+            "trainer", MagicMock(), "[%s] restarting", open_rendezvous=open_rendezvous
+        )
+
+        expected = [unittest.mock.call.publish(), unittest.mock.call.restart(agent._worker_group)]
+        if open_rendezvous:
+            expected.insert(0, unittest.mock.call.open_rendezvous())
+        assert calls.mock_calls == expected
+
+    def test_no_publish_when_there_is_no_restart(self):
+        agent = launcher.LocalElasticAgent.__new__(launcher.LocalElasticAgent)
+        agent._progress_tracker = MagicMock()
+        agent._progress_tracker.should_terminate_early.return_value = False
+        agent._remaining_restarts = 0
+        agent._publish_cycle_end_report = MagicMock()
+
+        assert not agent._handle_restart_decision("trainer", MagicMock(), "[%s] restarting")
+        agent._publish_cycle_end_report.assert_not_called()

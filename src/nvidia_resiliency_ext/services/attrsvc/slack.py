@@ -35,6 +35,7 @@ still guarded so a stripped install degrades rather than fails.
 
 from __future__ import annotations
 
+import http.client
 import logging
 import os
 from dataclasses import dataclass, field
@@ -51,9 +52,27 @@ from nvidia_resiliency_ext.attribution.orchestration.types import (
 from nvidia_resiliency_ext.attribution.postprocessing.slack import (
     HAS_SLACK,
     SlackApiError,
+    SlackClientError,
     WebClient,
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
+
+# Failures that cost one channel its alert and must not cost the others theirs.
+# ``SlackClientError`` is the base of every error the SDK raises itself, but a
+# connection timeout or a dropped socket is not one of them, and the HTTP layer
+# under WebClient raises those: ``OSError`` is the base of ``URLError``,
+# ``SSLError``, ``TimeoutError`` and the ``ConnectionError`` family, and
+# ``http.client`` keeps its own tree outside it.
+#
+# Deliberately not ``Exception``. A bug in this module should surface, not be
+# logged once per channel and swallowed, and a broad catch here would quietly
+# absorb whatever a future signal handler chose to raise.
+_DELIVERY_ERRORS: tuple[type[BaseException], ...] = (
+    SlackClientError,
+    OSError,
+    http.client.HTTPException,
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -774,77 +793,7 @@ def format_summary(
     return "\n".join(lines)
 
 
-def _clock(iso: Any) -> str:
-    """The wall-clock time out of an ISO-8601 stamp, for a one-glance read.
-
-    The date is dropped: an alert is read beside the job it is about, where the
-    day is never in question and a full stamp only crowds the line.
-    """
-    text = str(iso or "")
-    return text[11:19] if len(text) >= 19 else ""
-
-
-def _compact_duration(seconds: Any) -> str:
-    """Size up a span: ``42.1s``, ``3m20s``, ``3h0m``."""
-    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
-        return ""
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    if seconds < 3600:
-        return f"{int(seconds // 60)}m{int(seconds % 60)}s"
-    return f"{int(seconds // 3600)}h{int((seconds % 3600) // 60)}m"
-
-
-def format_timing(timing: Optional[Mapping[str, Any]]) -> str:
-    """How long the verdict took, as the thread reply's closing block.
-
-    Kept out of the channel line, which is deliberately one scannable line per
-    alert. The cycle start and the analysis start are separate bullets because
-    only the second one begins any analysis: collapsing them would present the
-    training cycle's own length as though it were how long a verdict took.
-    """
-    if not isinstance(timing, Mapping):
-        return ""
-    l4_s = timing.get("analysis_to_l4_answer_s")
-    bullets: list[str] = []
-
-    cycle_at = _clock(timing.get("cycle_started_at"))
-    if cycle_at:
-        bullets.append(f"  • cycle started     `{cycle_at}`")
-    started_at = _clock(timing.get("analysis_started_at"))
-    if started_at:
-        into = _compact_duration(timing.get("cycle_to_analysis_s"))
-        suffix = f"  _({into} into the cycle)_" if into else ""
-        bullets.append(f"  • analysis started  `{started_at}`{suffix}")
-    for label, at_key, delta_key in (
-        ("L0 answer       ", "l0_answer_at", "analysis_to_l0_answer_s"),
-        ("L4 answer       ", "l4_answer_at", "analysis_to_l4_answer_s"),
-    ):
-        at = _clock(timing.get(at_key))
-        if not at:
-            continue
-        delta = _compact_duration(timing.get(delta_key))
-        suffix = f"  _(+{delta})_" if delta else ""
-        bullets.append(f"  • {label}  `{at}`{suffix}")
-
-    llm_s = timing.get("llm_api_wall_clock_s")
-    llm = _compact_duration(llm_s)
-    if llm:
-        line = f"  • LLM API           `{llm}`"
-        if isinstance(l4_s, (int, float)) and not isinstance(l4_s, bool) and l4_s > 0:
-            line += f" of `{_compact_duration(l4_s)}`  _({llm_s / l4_s * 100:.0f}%)_"
-        bullets.append(line)
-
-    if not bullets:
-        return ""
-    return "*Analysis timing:*\n" + "\n".join(bullets)
-
-
-def format_details(
-    identity: AnalysisIdentity,
-    result: AttrSvcResult,
-    timing: Optional[Mapping[str, Any]] = None,
-) -> str:
+def format_details(identity: AnalysisIdentity, result: AttrSvcResult) -> str:
     """The thread reply: why this decision, and the evidence behind it."""
     fields = attribution_fields(result) or AttributionFields()
 
@@ -879,10 +828,6 @@ def format_details(
         if fields.missing_evidence:
             missing = "\n".join(f"  • {m}" for m in fields.missing_evidence)
             sections.append(f"*Missing evidence:*\n{missing}")
-    # Last: how long it took is context for the verdict, never ahead of it.
-    elapsed = format_timing(timing)
-    if elapsed:
-        sections.append(elapsed)
     return "\n".join(sections)
 
 
@@ -939,12 +884,7 @@ class SlackNotifier:
         """Whether a recommendation action is in the configured notify set."""
         return normalize_recommendation_action(action) in self.config.notify_actions
 
-    def notify(
-        self,
-        identity: AnalysisIdentity,
-        result: AttrSvcResult,
-        timing: Optional[Mapping[str, Any]] = None,
-    ) -> bool:
+    def notify(self, identity: AnalysisIdentity, result: AttrSvcResult) -> bool:
         """Send a notification for ``result`` if it is configured to page.
 
         Returns ``True`` only when a message was delivered.
@@ -958,7 +898,7 @@ class SlackNotifier:
         summary = format_summary(identity, result, self.config.cluster)
         summary += self._mention(identity.user)
 
-        details = format_details(identity, result, timing)
+        details = format_details(identity, result)
 
         # One top-level message per cycle per channel. Each failure is its own
         # event and stands on its own in the channel; the detail hangs off it so
@@ -969,16 +909,17 @@ class SlackNotifier:
         # into a second channel with the first one's ``ts`` would either fail or
         # attach the detail to an unrelated message.
         #
-        # Every failure here is caught, not just ``SlackApiError``. A connection
-        # timeout is not an API error, and letting one escape would cost every
-        # channel after it an alert the others received - the whole point of
-        # fanning out is that the channels do not share a fate.
+        # Delivery failures are caught per channel, not just ``SlackApiError``:
+        # a connection timeout is not an API error, and letting one escape
+        # would cost every channel after it an alert the others received - the
+        # whole point of fanning out is that the channels do not share a fate.
+        # ``_DELIVERY_ERRORS`` says why that is a named set and not ``Exception``.
         self.stats.attempts += 1
         delivered = 0
         for channel in self.config.channels:
             try:
                 posted = self._web_client().chat_postMessage(channel=channel, text=summary)
-            except Exception as e:
+            except _DELIVERY_ERRORS as e:
                 self.stats.channel_failures += 1
                 logger.error(
                     f"[{identity.job_id}] Slack notification to {channel} failed: "
@@ -996,7 +937,7 @@ class SlackNotifier:
                     self._web_client().chat_postMessage(
                         channel=channel, thread_ts=thread_ts, text=details
                     )
-                except Exception as e:
+                except _DELIVERY_ERRORS as e:
                     logger.warning(
                         f"[{identity.job_id}] Slack detail reply to {channel} failed: "
                         f"{type(e).__name__}: {e}"

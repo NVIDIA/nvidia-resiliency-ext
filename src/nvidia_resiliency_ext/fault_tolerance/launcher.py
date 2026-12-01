@@ -30,16 +30,12 @@ import os
 import re
 import signal
 import socket
-
-# More Info: https://bandit.readthedocs.io/en/latest/blacklists/blacklist_imports.html#b404-import-subprocess
-import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
 import uuid
 import warnings
 from argparse import REMAINDER, ArgumentParser
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from string import Template
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Type, Union
@@ -78,6 +74,7 @@ from torch.distributed.elastic.rendezvous.utils import (
 )
 from torch.distributed.elastic.utils import macros
 
+from nvidia_resiliency_ext.fault_tolerance.arg_types import str_to_bool
 from nvidia_resiliency_ext.fault_tolerance.attribution_manager import (
     DEFAULT_ATTRIBUTION_PORT,
     AttributionConfig,
@@ -89,12 +86,31 @@ from nvidia_resiliency_ext.fault_tolerance.cli_args import (
     add_log_funnel_args,
     add_no_restart_args,
     add_rendezvous_args,
+    default_rendezvous_timeouts,
+    parse_min_max_nnodes,
 )
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
-from nvidia_resiliency_ext.fault_tolerance.cycle_info_writer import CycleInfoReporter
+from nvidia_resiliency_ext.fault_tolerance.control_logging import agent_log_path
+from nvidia_resiliency_ext.fault_tolerance.cycle_info.grpc_transport import (
+    LogStreamEndReportPublisher,
+)
+from nvidia_resiliency_ext.fault_tolerance.cycle_info.messages import (
+    build_node_cycle_end_report,
+    launcher_node_id,
+    now_ms,
+)
+from nvidia_resiliency_ext.fault_tolerance.cycle_info.transport import CycleInfoPublisher
+from nvidia_resiliency_ext.fault_tolerance.cycle_info_writer import (
+    CycleInfoReporter,
+    _cycle_info_attempt_index_from_env,
+    _cycle_info_job_id_from_env,
+)
 from nvidia_resiliency_ext.fault_tolerance.data import (
     FT_LAUNCHER_IPC_SOCKET_ENV_VAR,
     FT_RANK_MONITOR_IPC_SOCKET_ENV_VAR,
+    LauncherChannelMsg,
+    RankTimeout,
+    TimeoutStopMsg,
     UpdateConfigMsg,
 )
 from nvidia_resiliency_ext.fault_tolerance.launcher_error_reporting import launcher_error_reporter
@@ -108,12 +124,12 @@ from nvidia_resiliency_ext.fault_tolerance.utils import (
     RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
     RDZV_SHUTDOWN_REASON_NO_PROGRESS,
     get_infrastructure_rank,
-    get_log_aggregator_shard_index,
     get_processes_by_pgids,
     is_infra_rank_zero,
     is_slurm_job_array,
     parse_bool_env,
     patched_method,
+    read_obj_from_ipc_stream,
     terminate_mp_processes,
     write_obj_to_ipc_stream,
 )
@@ -126,6 +142,22 @@ from nvidia_resiliency_ext.shared_utils.profiling import (
     ProfilingEvent,
     get_profiling_cycle,
     record_profiling_event,
+)
+from nvidia_resiliency_ext.shared_utils.proto.nvrx_interface_pb2 import (
+    CycleEndReasonWorkerCompleted,
+    CycleEndReasonWorkerFailed,
+    CycleEndReasonWorkerTerminatedByAttribution,
+    CycleEndReasonWorkerTerminatedDueToNoProgress,
+    CycleEndReasonWorkerTerminatedDueToPeer,
+    NodeCycleEndReport,
+)
+
+# Re-export shared helpers for existing integrations that import launcher symbols.
+from .log_funnel import (  # noqa: F401
+    LogFunnelPorts,
+    _grpc_child_wait_timeout_after_terminate,
+    _resolve_grpc_log_allowed_roots,
+    _validate_managed_attribution_listen_port_not_in_log_funnel,
 )
 
 __imports_finished__ = time.time()
@@ -142,6 +174,12 @@ if os.getenv('FT_LAUNCHER_LOGLEVEL') is not None:
 TORCHELASTIC_ENABLE_FILE_TIMER = "TORCHELASTIC_ENABLE_FILE_TIMER"
 TORCHELASTIC_TIMER_FILE = "TORCHELASTIC_TIMER_FILE"
 CYCLE_OUTCOME = "nv.nvrx.cycle.outcome"  # telemetry: how a restart cycle ended
+# Bound on joining the rank monitor listener thread at shutdown.
+RANK_MONITOR_LISTENER_JOIN_TIMEOUT = 2.0
+
+# Bound on waiting for a queued cycle end report to be handed to the gRPC data record stream before
+# the job ends.
+CYCLE_END_REPORT_PUBLISH_WAIT_TIMEOUT = 6.0
 
 FT_LAUNCHER_IPC_SOCKET = f"{tempfile.gettempdir()}/_ft_launcher{os.getpid()}.socket"
 
@@ -151,9 +189,6 @@ FT_LAUNCHER_IPC_SOCKET = f"{tempfile.gettempdir()}/_ft_launcher{os.getpid()}.soc
 logger = logging.getLogger(LogConfig.name)
 
 _NODE_HEALTH_CHECK_INSTANCE: Optional[NodeHealthCheck] = None
-# Populated on TCP store host when gRPC log aggregation is enabled: root-only [Popen] or
-# [root, leaf0, ..., leaf_{N-1}] when ft_log_aggregator_count > 1.
-_GRPC_SERVER_PROCESSES: List[subprocess.Popen] = []
 _ATTRIBUTION_MANAGER: Optional[AttributionManager] = None
 _DIAGNOSTIC_COLLECTOR = None
 
@@ -207,19 +242,9 @@ def _append_attribution_startup_failure(log_file: Optional[str], error: Exceptio
             stream.write(record)
             stream.flush()
     except Exception:
-        # The caller owns availability and integrity of --ft-nvrx-logfile. Never
+        # The caller owns availability and integrity of the agent log path. Never
         # replace the original launcher failure with an emergency logging error.
         pass
-
-
-def _shutdown_cycle_info_reporter_safely(rdzv_handler: Any) -> None:
-    shutdown_cycle_info_reporter = getattr(rdzv_handler, "shutdown_cycle_info_reporter", None)
-    if not callable(shutdown_cycle_info_reporter):
-        return
-    try:
-        shutdown_cycle_info_reporter()
-    except Exception:
-        logger.warning("Failed to shut down cycle info reporter", exc_info=True)
 
 
 def init_node_health_check(endpoint: Optional[str]) -> None:
@@ -273,14 +298,17 @@ def _no_restart_exit_code(args: Any) -> int:
 
 
 class NoRestartRequested(Exception):
-    """Raised when NVRx concluded the job must not be restarted.
+    """Raised when NVRx stops InJob recovery in the current generation.
 
     Covers both causes that reach that conclusion -- an attribution STOP verdict and the
     progress tracker finding no progress across restarts. Both exit with the same
-    dedicated code so downstream tooling gets one binary "do not requeue" signal; the
-    specific ``reason`` is recorded in the rendezvous store and the logs for diagnosis.
+    dedicated code so downstream tooling can distinguish this terminal decision from
+    an ordinary failure. The caller handles current-array cleanup; queued singleton
+    successors are not canceled by the launcher. The specific ``reason`` is recorded
+    in the rendezvous store and the logs for diagnosis.
 
-    Every launcher in the job raises this, not just the node that made the decision.
+    Peers that observe the verdict also raise this; a peer that loses its store
+    connection before reading the reason may instead report a generic failure.
     """
 
     def __init__(self, reason: str, message: Optional[str] = None):
@@ -345,8 +373,6 @@ class RankMonitorState:
     """State for a single rank monitor process and its IPC connections."""
     process: Any  # multiprocessing.Process
     socket_path: str = ""
-    listener_thread: Optional[threading.Thread] = None
-    stop_event: Optional[threading.Event] = None
 
 
 class LocalElasticAgent(SimpleElasticAgent):
@@ -464,6 +490,7 @@ class LocalElasticAgent(SimpleElasticAgent):
         restart_policy: str = "any-failed",
         is_store_host: bool = False,
         rank_monitors: Optional[Dict[int, RankMonitorState]] = None,
+        cycle_info_publisher: Optional[CycleInfoPublisher] = None,
     ):
         super().__init__(spec, exit_barrier_timeout)
         self._start_method = start_method
@@ -476,9 +503,18 @@ class LocalElasticAgent(SimpleElasticAgent):
         self._term_timeout = term_timeout
         self._workers_stop_timeout = workers_stop_timeout
         self._is_store_host = is_store_host
-        # Rank monitor state (process, IPC connections, listener tasks) per local rank
+        # Rank monitor state (process, socket path, message channel) per local rank
         # Pre-created rank monitors passed from config (created before gRPC)
         self._rank_monitors: Dict[int, RankMonitorState] = rank_monitors or dict()
+        # Latest timeout stop each monitor reported, by local rank (TimeoutStopMsg). Set by
+        # the rank monitor listener thread, read and cleared by the main thread, both under
+        # _timeout_stops_lock.
+        self._timeout_stops: Dict[int, TimeoutStopMsg] = {}
+        self._timeout_stops_lock = threading.Lock()
+        # Background thread with its own event loop, listening to the monitors' messages.
+        self._rank_monitor_listener: Optional[threading.Thread] = None
+        self._rank_monitor_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._rank_monitor_listen_task: Optional[asyncio.Task] = None
         self._ft_cfg = fault_tol_cfg
 
         # Setup IPC connections to pre-created rank monitors
@@ -508,6 +544,16 @@ class LocalElasticAgent(SimpleElasticAgent):
 
         self._cycle_phase = telemetry.Phase()
         self._run_phase = telemetry.Phase()
+        # How the latest cycle ended on this launcher, recorded when the end is observed, and
+        # whether it was published.
+        self._cycle_end_report: Optional[NodeCycleEndReport] = None
+        self._cycle_end_report_published = False
+        # The latest cycle this launcher started workers for; None until it did. A hot spare
+        # or late joiner waiting for a round has none for the running cycle.
+        self._workers_cycle: Optional[int] = None
+        # Sends the end reports towards the CycleAnalyzer, on this launcher's gRPC data record
+        # stream (it only queues them); None publishes nothing.
+        self._cycle_info_publisher = cycle_info_publisher
 
     DEFAULT_ROLE = "default"  # FIXME
 
@@ -614,7 +660,7 @@ class LocalElasticAgent(SimpleElasticAgent):
 
         self._tel_handle = telemetry.setup_telemetry(
             "nvrx.ft_launcher",
-            f"nvrx-agent-{self._node_id}",
+            f"node-agent-{self._node_id}",
             {"nv.nvrx.ftl.node": self._node_id},
         )
         telemetry.record_process_startup(
@@ -651,10 +697,13 @@ class LocalElasticAgent(SimpleElasticAgent):
             # keep their existing behavior.
             self._raise_if_no_restart(e)
             raise
+        except torch.distributed.DistError:
+            # The rendezvous store went away: its host ended the job, e.g. after another
+            # launcher used up the restarts, while this launcher's workers still ran.
+            self._report_cycle_end_on_exit(CycleEndReasonWorkerTerminatedDueToPeer)
+            raise
         except SignalException as e:
             logger.warning("Received %s death signal, shutting down workers, timeout %s sec.", e.sigval, self._term_timeout)
-            if self._is_store_host:
-                _shutdown_cycle_info_reporter_safely(self._rdzv_handler)
             self._shutdown(e.sigval, timeout=self._term_timeout)
             shutdown_called = True
             raise
@@ -716,7 +765,18 @@ class LocalElasticAgent(SimpleElasticAgent):
             # Same scheduler-facing meaning as an attribution STOP: NVRx decided, do not
             # requeue. Reported through the shared no-restart path so both causes are
             # indistinguishable to downstream tooling, rather than this one looking like
-            # an ordinary crash.
+            # an ordinary crash. Publish first: the shutdown reason ends the CycleAnalyzer.
+            # The end was recorded when it was detected (failure or peer restart). A launcher
+            # that saw the end itself now ends the job for no progress, so that is its end
+            # reason; one that only followed a peer's restart keeps DueToPeer, so it is not
+            # taken for an observer of the end. The failures and the detection time recorded
+            # with it are kept.
+            if (
+                self._cycle_end_report is not None
+                and self._cycle_end_report.end_reason != CycleEndReasonWorkerTerminatedDueToPeer
+            ):
+                self._cycle_end_report.end_reason = CycleEndReasonWorkerTerminatedDueToNoProgress
+            self._publish_cycle_end_report(wait=True)
             self._rdzv_handler.signal_no_restart(RDZV_SHUTDOWN_REASON_NO_PROGRESS)
             self._stop_workers(self._worker_group)
             self._worker_group.state = WorkerState.FAILED
@@ -729,11 +789,108 @@ class LocalElasticAgent(SimpleElasticAgent):
             self._remaining_restarts -= 1
             if open_rendezvous:
                 self._open_rendezvous_for_restart()
+            # Queued for the publisher thread; the restart does not wait for it.
+            self._publish_cycle_end_report()
             self._restart_workers(self._worker_group)
             return True
         else:
             # No more restarts available
             return False
+
+    def _record_cycle_end_report(
+        self, end_reason: int, failures: Optional[Dict[int, Any]] = None
+    ) -> None:
+        """Record how the current cycle ended on this launcher (a NodeCycleEndReport);
+        `end_reason` is an EndReason value of nvrx_interface.proto.
+
+        Call before stopping workers or deciding on a restart, so `detected_timestamp` is
+        the moment the end was observed rather than the end of teardown.
+
+        Best effort: a failure here is logged and never interrupts the restart path.
+        """
+        if not self._ft_cfg.is_cycle_info_enabled:
+            return
+        try:
+            detected_timestamp = now_ms()
+            cycle = self._get_global_cycle_number()
+            timeouts = self._collect_rank_monitor_timeouts(cycle, failures) if failures else None
+            self._cycle_end_report_published = False
+            self._cycle_end_report = build_node_cycle_end_report(
+                job_id=_cycle_info_job_id_from_env(),
+                attempt_index=_cycle_info_attempt_index_from_env(),
+                cycle=cycle,
+                node_id=launcher_node_id(self._node_id),
+                end_reason=end_reason,
+                workers=self._worker_group.workers,
+                failures=failures,
+                detected_timestamp=detected_timestamp,
+                timeouts=timeouts,
+            )
+            logger.debug("Cycle end report: %s", self._cycle_end_report)
+        except SignalException:
+            # Termination signals must reach run(), which shuts the workers down.
+            raise
+        except Exception as e:
+            self._cycle_end_report = None
+            logger.warning(f"Failed to record the cycle end report: {e}")
+
+    def _publish_cycle_end_report(self, wait: bool = False) -> None:
+        """Publish the end report of the cycle that just ended: queue it on the gRPC log
+        stream, ahead of the queued logs.
+
+        Returns at once, unless `wait`: then it waits, for a bounded time, until the end
+        report was handed to the stream. Wait before anything that ends the job, as the
+        shutdown key ends the CycleAnalyzer. Best effort: a failure is logged.
+        """
+        report = self._cycle_end_report
+        # Nothing recorded for this cycle: end reports are disabled or recording failed.
+        # Checked here, as the cycle number moves on once the next rendezvous completes.
+        if report is None or report.cycle_number != self._get_global_cycle_number():
+            return
+        publisher = self._cycle_info_publisher
+        if publisher is None:
+            return
+        try:
+            if not publisher.publish_end_report(report):
+                return
+            self._cycle_end_report_published = True
+            if wait and not publisher.flush(CYCLE_END_REPORT_PUBLISH_WAIT_TIMEOUT):
+                logger.warning(
+                    f"The end report of cycle {report.cycle_number} was not sent in time"
+                )
+        except SignalException:
+            # Termination signals must reach run(), which shuts the workers down; the wait
+            # above can last seconds.
+            raise
+        except Exception as e:
+            logger.warning(
+                f"Failed to publish the end report of cycle {report.cycle_number}: {e!r}"
+            )
+
+    def _report_cycle_end_on_exit(self, end_reason: int) -> None:
+        """Record and queue the end report of the current cycle when the agent leaves it
+        without one because the rendezvous store went away.
+
+        In the last cycle, launchers whose workers had not failed yet when the job ended
+        elsewhere would otherwise never report. A report already recorded for the cycle is
+        kept, and one already published is not sent again. Queued without waiting: it is
+        sent with the last logs, when the data record stream is drained at exit.
+
+        Nothing is reported for a cycle this launcher started no workers for, e.g. as a hot
+        spare whose round is still the running cycle: the analyzer counts every report
+        toward the cycle's active launchers, so the report could complete the cycle before
+        an active launcher's report arrives, which would then be dropped.
+        """
+        cycle = self._get_global_cycle_number()
+        if self._workers_cycle != cycle:
+            logger.debug(f"No end report for cycle {cycle}: this launcher ran no workers in it")
+            return
+        report = self._cycle_end_report
+        if report is None or report.cycle_number != cycle:
+            self._record_cycle_end_report(end_reason)
+        elif self._cycle_end_report_published:
+            return
+        self._publish_cycle_end_report()
 
     def _invoke_run(self, role: str = DEFAULT_ROLE) -> RunResult:
         return self._invoke_run_with_any_failed_policy(role)
@@ -761,6 +918,7 @@ class LocalElasticAgent(SimpleElasticAgent):
             put_metric(f"workers.{role}.{state.name.lower()}", 1)
 
             if state == WorkerState.SUCCEEDED:
+                self._record_cycle_end_report(CycleEndReasonWorkerCompleted)
                 logger.info(
                     "[%s] worker group successfully finished."
                     " Waiting %s seconds for other agents to finish.",
@@ -769,13 +927,14 @@ class LocalElasticAgent(SimpleElasticAgent):
                 )
                 self._run_phase.close()
                 self._cycle_phase.close({CYCLE_OUTCOME: "completed"})
+                self._publish_cycle_end_report(wait=True)
                 self._exit_barrier()
                 return run_result
 
             # An attribution STOP preempts any restart decision, in both healthy and
             # failed states. Only the node that owns the attribution client can latch a
             # verdict -- the store-host launcher when attribution runs colocated, and no
-            # launcher at all when it runs under a standalone nvrx-control process. This
+            # launcher at all when it runs under a separate job-controller process. This
             # is a local attribute read, so it costs nothing at the monitor interval, and
             # it runs before the store poll below so the stopping node skips a TCPStore
             # round trip it no longer needs.
@@ -783,11 +942,17 @@ class LocalElasticAgent(SimpleElasticAgent):
             # Deliberately placed below SUCCEEDED: a workload that finished is not killed
             # because an earlier cycle was later attributed as fatal.
             if rdzv_handler.attribution_stop_requested():
+                # The worker group may also have failed in this same poll.
+                self._record_cycle_end_report(
+                    CycleEndReasonWorkerTerminatedByAttribution, run_result.failures
+                )
                 logger.error(
                     "[%s] Attribution recommended stopping the job; terminating workers "
                     "and signalling the rest of the job.",
                     role,
                 )
+                # Before the shutdown reason is written, which ends the CycleAnalyzer.
+                self._publish_cycle_end_report(wait=True)
                 # Writes the shutdown reason and opens the next round, which is what peers
                 # already poll for. No node needs a new steady-state check.
                 self._run_phase.close()
@@ -801,6 +966,8 @@ class LocalElasticAgent(SimpleElasticAgent):
                 )
 
             if state in {WorkerState.UNHEALTHY, WorkerState.FAILED}:
+                # WorkerTerminatedByRankMonitor instead if a rank monitor stopped a worker.
+                self._record_cycle_end_report(CycleEndReasonWorkerFailed, run_result.failures)
                 # Record failure detection event
                 record_profiling_event(
                     ProfilingEvent.FAILURE_DETECTED,
@@ -848,7 +1015,8 @@ class LocalElasticAgent(SimpleElasticAgent):
                 if should_restart:
                     continue  # Continue monitoring after restart
 
-                # No more restarts (either exhausted or early termination)
+                # No more restarts (either exhausted or early termination).
+                self._publish_cycle_end_report(wait=True)
                 self._stop_workers(self._worker_group)
                 self._cycle_phase.close()
                 self._worker_group.state = WorkerState.FAILED
@@ -862,14 +1030,27 @@ class LocalElasticAgent(SimpleElasticAgent):
                     # The round may have been opened to broadcast a no-restart decision rather
                     # than to restart. One extra store read, only once, at the moment the
                     # job is ending.
+                    self._record_cycle_end_report(CycleEndReasonWorkerTerminatedDueToPeer)
                     no_restart = rdzv_handler.no_restart_reason()
                     if no_restart is not None:
+                        # An attribution STOP stopped these workers. Under supervised
+                        # control the job-controller latches it and no launcher can, so
+                        # carry the cause into this launcher's end report. The detection
+                        # time recorded with it is kept.
+                        if (
+                            no_restart == RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP
+                            and self._cycle_end_report is not None
+                        ):
+                            self._cycle_end_report.end_reason = (
+                                CycleEndReasonWorkerTerminatedByAttribution
+                            )
                         logger.error(
                             "[%s] Another launcher reported a no-restart decision (%s); "
                             "terminating workers.",
                             role,
                             no_restart,
                         )
+                        self._publish_cycle_end_report(wait=True)
                         self._run_phase.close()
                         self._stop_workers(self._worker_group)
                         self._cycle_phase.close({CYCLE_OUTCOME: "terminated"})
@@ -894,6 +1075,8 @@ class LocalElasticAgent(SimpleElasticAgent):
                     )
 
                     if not should_restart:
+                        # Publish before launch_agent writes the shutdown key.
+                        self._publish_cycle_end_report(wait=True)
                         self._stop_workers(self._worker_group)
                         self._cycle_phase.close()
                         self._worker_group.state = WorkerState.FAILED
@@ -956,8 +1139,6 @@ class LocalElasticAgent(SimpleElasticAgent):
             rank_monitors[local_rank] = RankMonitorState(
                 process=rmon_proc,
                 socket_path="",  # Will be set later in _connect_to_rank_monitor
-                listener_thread=None,
-                stop_event=None,
             )
             new_monitors.append((local_rank, rmon_proc))
 
@@ -965,29 +1146,90 @@ class LocalElasticAgent(SimpleElasticAgent):
 
 
     def _setup_rank_monitor_connections(self):
-        """
-        Setup IPC connections to pre-created rank monitors.
+        """Record the pre-created monitors' socket paths and start listening to them.
 
-        This establishes bidirectional communication channels between the launcher
-        and each rank monitor subprocess for progress tracking and control.
+        One background thread runs an event loop with one listening task per monitor
+        (_listen_to_rank_monitor). The loop and its task are created here, so shutdown can
+        cancel them as soon as this returns.
         """
-        new_monitors = [
-            (local_rank, state.process)
-            for local_rank, state in self._rank_monitors.items()
-        ]
+        for local_rank, state in self._rank_monitors.items():
+            self._connect_to_rank_monitor(local_rank, state.process)
+        loop = asyncio.new_event_loop()
+        self._rank_monitor_loop = loop
+        self._rank_monitor_listen_task = loop.create_task(self._listen_to_rank_monitors())
+        self._rank_monitor_listener = threading.Thread(
+            target=self._run_rank_monitor_listener,
+            daemon=True,
+            name="RankMonitorListener",
+        )
+        self._rank_monitor_listener.start()
+        logger.debug(f"Listening to {len(self._rank_monitors)} rank monitors")
 
-        if new_monitors:
-            async def connect_all():
-                await asyncio.gather(
-                    *[self._connect_to_rank_monitor(lr, rmon) for lr, rmon in new_monitors]
-                )
-            asyncio.run(connect_all())
-            logger.debug(f"Established IPC connections to {len(new_monitors)} rank monitors")
+    def _run_rank_monitor_listener(self) -> None:
+        """Body of the listener thread: run the listening tasks until they end or are cancelled."""
+        loop = self._rank_monitor_loop
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._rank_monitor_listen_task)
+        except asyncio.CancelledError:
+            pass  # stopped by _stop_rank_monitor_listener
+        except Exception as e:
+            logger.error(f"Rank monitor listener failed: {e!r}")
+        finally:
+            loop.close()
+
+    async def _listen_to_rank_monitors(self) -> None:
+        await asyncio.gather(
+            *(
+                self._listen_to_rank_monitor(local_rank, state.socket_path)
+                for local_rank, state in self._rank_monitors.items()
+            ),
+            return_exceptions=True,  # one monitor's failure does not end the others
+        )
+
+    async def _listen_to_rank_monitor(self, local_rank: int, socket_path: str) -> None:
+        """Open the channel to one monitor and handle its messages until it closes.
+
+        The connection is marked with LauncherChannelMsg, so the monitor sends its messages
+        (e.g. TimeoutStopMsg) on it. Without the channel the monitor works as before, but
+        the launcher does not learn of its timeout stops.
+        """
+        try:
+            reader, writer = await asyncio.open_unix_connection(socket_path)
+        except OSError as e:
+            logger.warning(f"Failed to open the channel from rank monitor {local_rank}: {e}")
+            return
+        try:
+            await write_obj_to_ipc_stream(LauncherChannelMsg(), writer)
+            while True:
+                msg = await read_obj_from_ipc_stream(reader)
+                self._handle_rank_monitor_msg(local_rank, msg)
+        except asyncio.IncompleteReadError:
+            logger.warning(f"Lost the channel from rank monitor {local_rank}: closed by it")
+        except (ConnectionError, OSError) as e:
+            logger.warning(f"Lost the channel from rank monitor {local_rank}: {e!r}")
+        except Exception as e:  # e.g. a message that cannot be unpickled
+            logger.error(f"Stopped listening to rank monitor {local_rank}: {e!r}")
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    def _stop_rank_monitor_listener(self) -> None:
+        """Cancel the listening tasks from the main thread and wait for the thread to end."""
+        loop, task = self._rank_monitor_loop, self._rank_monitor_listen_task
+        if loop is not None and task is not None:
+            with contextlib.suppress(RuntimeError):  # the loop already closed
+                loop.call_soon_threadsafe(task.cancel)
+        if self._rank_monitor_listener is not None:
+            self._rank_monitor_listener.join(timeout=RANK_MONITOR_LISTENER_JOIN_TIMEOUT)
 
     def shutdown_rank_monitors(self):
         # Skip if rank monitors were disabled
         if os.getenv('NVRX_DISABLE_RANK_MONITORS'):
             return
+
+        self._stop_rank_monitor_listener()
 
         # Terminate rank monitor processes
         for local_rank, state in self._rank_monitors.items():
@@ -1005,15 +1247,64 @@ class LocalElasticAgent(SimpleElasticAgent):
             with contextlib.suppress(Exception):
                 os.unlink(self.get_rank_mon_socket_path(local_rank))
 
-    async def _connect_to_rank_monitor(self, local_rank: int, rmon_proc) -> None:
-        """Record rank monitor socket path for cycle updates.
+    def _connect_to_rank_monitor(self, local_rank: int, rmon_proc) -> None:
+        """Record the monitor's socket path.
 
-        The launcher sends cycle updates to rank monitors via short-lived connections.
-        Progress is tracked via the checkpoint iteration file (when set), not from rank monitor.
+        The launcher sends its requests (e.g. cycle updates) on short-lived connections to
+        that socket; the listener thread keeps one more open for the monitor's messages.
         """
         launcher_to_rmon_socket = f"{tempfile.gettempdir()}/_ft_launcher{rmon_proc.pid}_to_rmon.socket"
         state = self._rank_monitors[local_rank]
         state.socket_path = launcher_to_rmon_socket
+
+    def _handle_rank_monitor_msg(self, local_rank: int, msg: Any) -> None:
+        """Handle one message from a monitor; runs on the listener thread."""
+        if isinstance(msg, TimeoutStopMsg):
+            with self._timeout_stops_lock:
+                # The first timeout stop of a cycle wins, as in the monitor.
+                previous = self._timeout_stops.get(local_rank)
+                if previous is None or previous.cycle < msg.cycle:
+                    self._timeout_stops[local_rank] = msg
+        else:
+            logger.debug(f"Ignored a message from rank monitor {local_rank}: {msg!r}")
+
+    def _collect_rank_monitor_timeouts(
+        self, cycle: int, failures: Dict[int, Any]
+    ) -> Dict[int, RankTimeout]:
+        """Return the timeouts on which the monitors stopped exited workers in `cycle`.
+
+        Reads the timeout stops the listener thread received. A monitor sends its
+        TimeoutStopMsg before it signals the worker, so the message is in the launcher's
+        socket buffer by the time the worker exits.
+
+        TODO: known race, not handled yet. Being in the socket buffer does not mean the
+        listener has read and stored the message: if this runs first, a worker stopped by
+        its monitor is reported as failed. The monitor cannot tell when the launcher has
+        read it; only a reply can. A possible fix: the monitor waits for an ack before it
+        signals the worker. This delays the kill, by up to the ack timeout if the launcher
+        is stuck, and makes the monitor's kill depend on the launcher. The wait must not
+        block the monitor's event loop.
+
+        Args:
+            cycle: The cycle in which the workers exited.
+            failures: Exited workers, keyed by global rank.
+
+        Returns:
+            Timeouts keyed by global rank, only for workers stopped by their monitor.
+        """
+        with self._timeout_stops_lock:
+            stops = dict(self._timeout_stops)
+        timeouts = {}
+        for worker in self._worker_group.workers:
+            msg = stops.get(worker.local_rank)
+            if (
+                worker.global_rank in failures
+                and msg is not None
+                and msg.cycle == cycle
+                and msg.pid == worker.id
+            ):
+                timeouts[worker.global_rank] = msg.timeout
+        return timeouts
 
     def _send_cycle_to_rank_monitors(self, current_cycle: int) -> None:
         """Send current cycle number to all rank monitors.
@@ -1021,12 +1312,15 @@ class LocalElasticAgent(SimpleElasticAgent):
         This updates the cycle number in rank monitors so they can include it in timeout logs.
         Should be called at the start of each cycle (in _start_workers).
 
-        Note: Creates short-lived connections for sending. The persistent listener connections
-        are read-only and run in separate thread event loops, so we can't reuse them for writing.
+        Note: Creates short-lived connections for sending. The timeout stops of earlier
+        cycles are dropped first.
 
         Args:
             current_cycle: The current training cycle number (0 = initial, 1 = first restart, etc.)
         """
+        with self._timeout_stops_lock:
+            self._timeout_stops.clear()
+
         async def send_cycle_to_monitor(local_rank: int, socket_path: str):
             try:
                 reader, writer = await asyncio.open_unix_connection(socket_path)
@@ -1053,6 +1347,7 @@ class LocalElasticAgent(SimpleElasticAgent):
             asyncio.run(send_to_all())
         except Exception as e:
             logger.error(f"Error sending cycle to rank monitors: {e}")
+
 
     def _setup_local_watchdog(self, envs: Dict[int, Dict[str, str]]) -> None:
         enable_watchdog_env_name = TORCHELASTIC_ENABLE_FILE_TIMER
@@ -1227,6 +1522,8 @@ class LocalElasticAgent(SimpleElasticAgent):
         # The rendezvous round is operational state. Worker launch must not depend
         # on telemetry state being available or initialized.
         restart_count = self._get_global_cycle_number()
+        # This launcher runs workers in this cycle, so it reports how the cycle ends.
+        self._workers_cycle = restart_count
 
         # Send current cycle number to rank monitors for logging
         self._send_cycle_to_rank_monitors(restart_count)
@@ -1694,26 +1991,12 @@ class LaunchConfig:
     metrics_cfg: Dict[str, str] = field(default_factory=dict)
     local_addr: Optional[str] = None
     rank_monitors: Dict[int, "RankMonitorState"] = field(default_factory=dict)
+    # gRPC log server this launcher sends its logs to; it also takes the cycle records.
+    log_server_address: Optional[str] = None
+    is_control_host_agent: bool = False
 
     def __post_init__(self):
-        default_timeout = 900
-        if self.rdzv_timeout != -1:
-            self.rdzv_configs["timeout"] = self.rdzv_timeout
-        elif "timeout" not in self.rdzv_configs:
-            self.rdzv_configs["timeout"] = default_timeout
-        # bump Torch Elastic default timeouts, so it will work with large scale workloads
-        if "join_timeout" not in self.rdzv_configs:
-            self.rdzv_configs["join_timeout"] = 300
-        if "last_call_timeout" not in self.rdzv_configs:
-            self.rdzv_configs["last_call_timeout"] = 1
-        if "close_timeout" not in self.rdzv_configs:
-            self.rdzv_configs["close_timeout"] = 30
-        if "read_timeout" not in self.rdzv_configs:
-            self.rdzv_configs["read_timeout"] = 60
-        # Optional: wait for TCPStore server with short probes before connecting (avoids connect timeout).
-        # Default 2 minutes; job-array deployment can set store_connect_wait_seconds=600 in rdzv_configs.
-        if "store_connect_wait_seconds" not in self.rdzv_configs:
-            self.rdzv_configs["store_connect_wait_seconds"] = 120
+        default_rendezvous_timeouts(self.rdzv_configs, legacy_timeout=self.rdzv_timeout)
 
         # Post-processing to enable refactoring to introduce logs_specs due to non-torchrun API usage
         if self.logs_specs is None:
@@ -1810,6 +2093,28 @@ def _is_store_host(params: RendezvousParameters) -> bool:
     return _is_store_host_from_config(host, params.config)
 
 
+def _create_cycle_info_publisher(config: LaunchConfig) -> Optional[CycleInfoPublisher]:
+    """Create the publisher of this launcher's end reports: on its gRPC data record stream to the
+    log server (StreamDataRecords), so no other channel or call is needed.
+
+    Returns:
+        None when cycle info is not written (no --ft-cycle-info-dir), or logs are not
+        forwarded over gRPC.
+    """
+    logs_specs = config.logs_specs
+    if (
+        not config.fault_tol_cfg.is_cycle_info_enabled
+        or not config.log_server_address
+        or not isinstance(logs_specs, PipeBasedLogsSpecs)
+    ):
+        return None
+    logger.debug(
+        "Publishing the cycle end reports on the data record stream to %s",
+        config.log_server_address,
+    )
+    return LogStreamEndReportPublisher(logs_specs.publish_record, logs_specs.wait_for_records)
+
+
 def launch_agent(
     config: LaunchConfig,
     entrypoint: Union[Callable, str, None],
@@ -1872,8 +2177,6 @@ def launch_agent(
     rdzv_parameters.config["is_store_host"] = is_store_host
     # Add nproc_per_node so the rendezvous handler can restore local_world_size for standby->active transitions
     rdzv_parameters.config["nproc_per_node"] = config.nproc_per_node
-    if config.fault_tol_cfg.cycle_info_dir:
-        rdzv_parameters.config["cycle_info_dir"] = config.fault_tol_cfg.cycle_info_dir
 
     spec = WorkerSpec(
         role=config.role,
@@ -1888,6 +2191,9 @@ def launch_agent(
         local_addr=config.local_addr,
     )
 
+    # The publisher of this launcher's end reports, on its gRPC data record stream.
+    cycle_info_publisher = _create_cycle_info_publisher(config)
+
     agent = LocalElasticAgent(
         spec=spec,
         fault_tol_cfg=config.fault_tol_cfg,
@@ -1899,12 +2205,14 @@ def launch_agent(
         restart_policy=config.restart_policy,
         is_store_host=is_store_host,
         rank_monitors=config.rank_monitors,  # Pass pre-created rank monitors
+        cycle_info_publisher=cycle_info_publisher,
     )
 
     # Set agent reference in rendezvous handler for callbacks
     # This allows the handler to directly sync agent state (like progress tracker)
     # when important events occur (e.g., rendezvous round updates)
     spec.rdzv_handler.set_agent(agent)
+    spec.rdzv_handler.set_cycle_info_publisher(cycle_info_publisher)
 
     # Keep the rendezvous open unless this launcher reaches an explicitly terminal
     # outcome. An unexpected exception is local to this launcher until proven
@@ -1979,8 +2287,8 @@ def launch_agent(
         shutdown_rdzv = False
         logger.error(f"Agent .run() raised SignalException: {e}")
         events.record(agent.get_event_failed())
-        if agent.any_rank_failed():
-            logger.warning("Some ranks exited with non-zero. Re-raising SignalException.")
+        if getattr(config, "is_control_host_agent", False) or agent.any_rank_failed():
+            logger.warning("Agent interrupted without confirmed completion. Re-raising SignalException.")
             raise
         logger.info("All ranks exited gracefully. Launcher exiting without an error.")
     except Exception as e:
@@ -1996,6 +2304,8 @@ def launch_agent(
                 agent._rdzv_handler.shutdown()
         agent.shutdown_rank_monitors()
         _stop_diagnostic_collector()
+        # The queued end reports are sent with the last logs: logs_specs.cleanup() drains
+        # the data record stream.
 
         # Store host: TCPStore lives in this process; on exit it is destroyed and rendezvous
         # ends. Wait a short grace period so other nodes can read final state (e.g. permanent close key,
@@ -2004,8 +2314,6 @@ def launch_agent(
         if is_store_host:
             # Trigger attribution service analysis for final cycle
             agent._request_terminal_attribution()
-
-            _shutdown_cycle_info_reporter_safely(agent._rdzv_handler)
 
             grace_period = 3.0  # seconds
             logger.info(
@@ -2023,9 +2331,12 @@ def launch_agent(
         with contextlib.suppress(Exception):
             os.unlink(FT_LAUNCHER_IPC_SOCKET)
 
-        # Gracefully shut down reader thread LAST to capture all launcher logs
-        # This must be the final cleanup step to avoid losing logs during shutdown
-        if isinstance(config.logs_specs, PipeBasedLogsSpecs):
+        # The supervised node-agent keeps its reader alive for main()'s final
+        # outcome log. main() drains it before the supervisor stops aggregation.
+        # Other launch paths retain their existing cleanup ownership.
+        if isinstance(config.logs_specs, PipeBasedLogsSpecs) and not getattr(
+            config, "is_control_host_agent", False
+        ):
             config.logs_specs.cleanup()
 
 
@@ -2425,7 +2736,15 @@ def get_args_parser() -> ArgumentParser:
         help="Start a local standalone rendezvous backend that is represented by a C10d TCP store "
         "on a free port. Useful when launching single-node, multi-worker job. If specified "
         "--rdzv-backend, --rdzv-endpoint, --rdzv-id are auto-assigned and any explicitly set values "
-        "are ignored.",
+        "are ignored. This single-node development mode uses local logging without gRPC aggregation, "
+        "and writes no cycle info (--ft-cycle-info-dir is ignored).",
+    )
+    parser.add_argument(
+        "--ft-control-only",
+        "--ft_control_only",
+        action=check_env,
+        help="Run the control supervisor and its services without a local node-agent or training "
+        "workers. Use on an external CPU control host; --nnodes counts compute nodes only.",
     )
 
     #
@@ -2531,7 +2850,6 @@ def get_args_parser() -> ArgumentParser:
         parser,
         action=env,
         enable_default=None,
-        enable_type=lambda x: x.lower() == 'true',
     )
 
     parser.add_argument(
@@ -2726,7 +3044,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-enable-nic-monitor",
         "--ft-enable_nic_monitor",
-        type=lambda x: str(x).lower() not in ["false", "0", "no"],
+        type=str_to_bool,
         default=None,
         dest="ft_enable_nic_monitor",
         help="Enable or Disable NIC health monitoring in training. "
@@ -2736,7 +3054,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-enable-nic-healthcheck",
         "--ft-enable_nic_healthcheck",
-        type=lambda x: str(x).lower() not in ["false", "0", "no"],
+        type=str_to_bool,
         default=None,
         dest="ft_enable_nic_healthcheck",
         help="Enable or Disable NIC link state health check before rendezvous. "
@@ -2780,7 +3098,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-enable-dist-storage-healthcheck",
         "--ft_enable_dist_storage_healthcheck",
-        type=str,
+        type=str_to_bool,
         default=None,
         dest="ft_enable_dist_storage_healthcheck",
         help="Enable distributed storage health check (Lustre + NFS) before rendezvous. "
@@ -2811,7 +3129,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-skip-section-response",
         "--ft-skip_section_response",
-        type=lambda x: str(x).lower() in ["true", "1", "yes"],
+        type=str_to_bool,
         default=None,
         dest="ft_skip_section_response",
         help="Part of Fault Tolerance pkg config (skip_section_response). "
@@ -2836,7 +3154,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-numa-bind-strict",
         "--ft-numa_bind_strict",
-        type=lambda x: str(x).lower() not in ["false", "0", "no"],
+        type=str_to_bool,
         default=None,
         dest="ft_numa_bind_strict",
         help="Enable or disable strict NUMA binding with both CPU and memory bound to the same NUMA node "
@@ -2881,7 +3199,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-check-remaining-processes",
         "--ft-check_remaining_processes",
-        type=lambda x: str(x).lower() not in ["false", "0", "no"],
+        type=str_to_bool,
         default=None,
         dest="ft_check_remaining_processes",
         help="Part of Fault Tolerance pkg config (check_remaining_processes). "
@@ -2894,7 +3212,7 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "--ft-install-exception-hook",
         "--ft-install_exception_hook",
-        type=lambda x: str(x).lower() not in ["false", "0", "no"],
+        type=str_to_bool,
         default=None,
         dest="ft_install_exception_hook",
         help="Part of Fault Tolerance pkg config (install_exception_hook). "
@@ -2950,8 +3268,9 @@ def get_args_parser() -> ArgumentParser:
     parser.add_argument(
         "training_script",
         type=str,
+        nargs="?",
         help="Full path to the (single GPU) training program/script to be launched in parallel, "
-        "followed by all the arguments for the training script.",
+        "followed by all the arguments for the training script. Required unless --ft-control-only is set.",
     )
 
     # Rest from the training program.
@@ -2962,21 +3281,33 @@ def get_args_parser() -> ArgumentParser:
 
 def parse_args(args):
     parser = get_args_parser()
-    return parser.parse_args(args)
+    parsed = parser.parse_args(args)
+    try:
+        _validate_launch_mode(parsed)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return parsed
 
 
-def parse_min_max_nnodes(nnodes: str):
-    arr = nnodes.split(":")
-
-    if len(arr) == 1:
-        min_nodes = max_nodes = int(arr[0])
-    elif len(arr) == 2:
-        min_nodes = int(arr[0])
-        max_nodes = int(arr[1])
-    else:
-        raise RuntimeError(f'nnodes={nnodes} is not in "MIN:MAX" format')  # noqa: E231
-
-    return min_nodes, max_nodes
+def _validate_launch_mode(args):
+    control_only = getattr(args, "ft_control_only", False)
+    cycle_info_job_id = getattr(args, "ft_cycle_info_job_id", None)
+    if control_only:
+        if args.standalone:
+            raise ValueError("--ft-control-only cannot be combined with --standalone")
+        if args.training_script is not None:
+            raise ValueError("--ft-control-only does not accept a training command")
+        if not args.rdzv_endpoint:
+            raise ValueError("--ft-control-only requires --rdzv-endpoint")
+        if args.ft_cycle_info_dir and not cycle_info_job_id:
+            raise ValueError("--ft-control-only requires --ft-cycle-info-job-id with --ft-cycle-info-dir")
+    elif args.training_script is None:
+        raise ValueError("a training command is required unless --ft-control-only is set")
+    if cycle_info_job_id is not None:
+        if not control_only:
+            raise ValueError("--ft-cycle-info-job-id is only supported with --ft-control-only")
+        if not cycle_info_job_id.strip():
+            raise ValueError("--ft-cycle-info-job-id must be non-empty")
 
 
 def determine_local_world_size(nproc_per_node: str):
@@ -3108,6 +3439,11 @@ def _validate_slurm_single_launcher_per_node() -> None:
 
 def _validate_args(args: Any) -> None:
     """Centralized validation of CLI args (cross-flag consistency). Raises ValueError if invalid."""
+    _validate_launch_mode(args)
+    for option in ("ft_nvrx_logfile", "ft_per_cycle_applog_prefix"):
+        path = getattr(args, option, None)
+        if path and not os.path.isabs(path):
+            raise ValueError(f"--{option.replace('_', '-')} must be an absolute path, got: {path}")
     n_log_agg = int(getattr(args, "ft_log_aggregator_count", 0))
     if n_log_agg < 0:
         raise ValueError(
@@ -3146,12 +3482,37 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
     # If ``args`` not passed, defaults to ``sys.argv[:1]``
     fault_tol_cfg = FaultToleranceConfig.from_args(args)
     _validate_args(args)
-    if getattr(args, "ft_nvrx_logfile", None):
+    launcher_log_file = launcher_log_file or agent_log_path(args.ft_nvrx_logfile)
+    if args.standalone:
+        if args.ft_enable_log_server:
+            logger.info("Standalone development mode uses local logging; disabling gRPC aggregation.")
+        args.ft_enable_log_server = False
+        # The cycle info files are written by the CycleAnalyzer of the control process, which
+        # standalone does not start. Cleared so workers get no NVRX_CURRENT_CYCLE_INFO.
+        if fault_tol_cfg.cycle_info_dir:
+            logger.warning(
+                "--ft-cycle-info-dir is ignored with --standalone: cycle info is written "
+                "only by the control process, which standalone does not start."
+            )
+            fault_tol_cfg.cycle_info_dir = None
+            args.ft_cycle_info_dir = None
+    elif getattr(args, "ft_nvrx_logfile", None):
         if getattr(args, "ft_enable_log_server", None) is None:
             logger.info(
                 "--ft-nvrx-logfile is set; enabling --ft-enable-log-server automatically."
             )
             args.ft_enable_log_server = True
+    # End reports travel on the launchers' gRPC data record streams, which exist only with both
+    # flags.
+    if fault_tol_cfg.is_cycle_info_enabled and not (
+        getattr(args, "ft_enable_log_server", False)
+        and getattr(args, "ft_per_cycle_applog_prefix", None)
+    ):
+        logger.warning(
+            "Cycle end reports are not gathered: they are sent on the gRPC data record stream, "
+            "which needs --ft-enable-log-server and --ft-per-cycle-applog-prefix. "
+            "Cycle info files will have an empty end_report."
+        )
 
     min_nodes, max_nodes = parse_min_max_nnodes(args.nnodes)
     assert 0 < min_nodes <= max_nodes
@@ -3211,7 +3572,7 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
     # child keeps only its ownership lock and the launcher's stdout/stderr.
     _start_diagnostic_collector(
         fault_tol_cfg,
-        launcher_log_file or getattr(args, "ft_nvrx_logfile", None),
+        launcher_log_file,
         local_world_size=nproc_per_node,
     )
 
@@ -3292,6 +3653,8 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
     if base_log_file:
         rdzv_configs['cycle_log_prefix'] = base_log_file
 
+    # Set only when this launcher sends its logs to a gRPC log server.
+    grpc_server_address = None
     if base_log_file:
         # Validate that the path is absolute (not relative)
         if not os.path.isabs(base_log_file):
@@ -3313,7 +3676,6 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
         is_tcp_store_host = _is_store_host_from_config(host, rdzv_configs)
 
         # Configure gRPC if enabled
-        grpc_server_address = None
         node_id = None
         log_funnel_ports = None
 
@@ -3354,28 +3716,9 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
             pid = os.getpid()
             node_id = f"{hostname}_{pid}"
 
-            # CRITICAL: Start gRPC server BEFORE creating PipeBasedLogsSpecs
-            # If we're the TCP store host and server fails to start, we need to know
-            # NOW before we configure logging to use gRPC (chicken-and-egg problem)
-            if is_tcp_store_host:
-                grpc_server_address = f"localhost:{grpc_port}"
-
-                global _GRPC_SERVER_PROCESSES
-                grpc_log_prefix = _resolve_grpc_log_server_log_prefix(args)
-                assert grpc_log_prefix is not None
-                _GRPC_SERVER_PROCESSES = _start_grpc_log_servers(
-                    args, grpc_log_prefix, log_funnel_ports
-                )
-
-                if not _GRPC_SERVER_PROCESSES:
-                    logger.error(
-                        "Failed to start gRPC log server(s) on TCP store host. "
-                        "Disabling gRPC log aggregation for all nodes (falling back to direct file writing)."
-                    )
-                    grpc_server_address = None
-                    node_id = None
-            else:
-                grpc_server_address = f"{rdzv_endpoint_host}:{grpc_port}"
+            # The supervisor owns the servers. Every node-agent is a client,
+            # including the control host's agent. Standalone uses local files.
+            grpc_server_address = f"{rdzv_endpoint_host}:{grpc_port}"
 
         # CRITICAL: Create rank monitors BEFORE PipeBasedLogsSpecs (which starts gRPC client thread)
         # This ensures rank monitors are forked before any threads exist (fork-safe)
@@ -3431,6 +3774,8 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
         logs_specs=logs_specs,
         fault_tol_cfg=fault_tol_cfg,
         rank_monitors=rank_monitors,  # Pass pre-created rank monitors
+        log_server_address=grpc_server_address,
+        is_control_host_agent=getattr(args, "_is_control_host_agent", False),
     )
 
     with_python = not args.no_python
@@ -3474,432 +3819,49 @@ def run_script_path(training_script: str, *training_script_args: str):
     runpy.run_path(sys.argv[0], run_name="__main__")
 
 
-def _strip_log_suffix(path: str) -> str:
-    if path.endswith('.log'):
-        return path[:-4]
-    return path
+def _should_start_control_supervisor(args):
+    """Select supervision for non-standalone launches by role, then endpoint ownership."""
+    # The supervisor's node-agent must not create another supervisor.
+    if getattr(args, "_is_control_host_agent", False):
+        return False
 
-
-def _resolve_grpc_log_server_log_prefix(args: Any) -> Optional[str]:
-    explicit_prefix = getattr(args, 'ft_log_server_log_prefix', None)
-    if explicit_prefix:
-        return explicit_prefix
-
-    nvrx_logfile = getattr(args, 'ft_nvrx_logfile', None)
-    if nvrx_logfile:
-        return _strip_log_suffix(nvrx_logfile) + '_grpc'
-
-    app_log_prefix = getattr(args, 'ft_per_cycle_applog_prefix', None)
-    if app_log_prefix:
-        return _strip_log_suffix(app_log_prefix) + '_grpc'
-
-    return None
-
-
-def _grpc_log_path(log_prefix: str, suffix: str) -> str:
-    return log_prefix + suffix
-
-
-def _resolve_grpc_log_allowed_roots(args: Any) -> List[str]:
-    """
-    Directories the gRPC log servers are allowed to write into.
-
-    The servers bind an unauthenticated port and write to a path chosen by each client, so
-    they are given exactly the directories that gRPC clients actually target: the per-cycle
-    application log prefix and the launcher log. Per-cycle files (``<prefix>_cycleN.log``)
-    stay in the prefix's directory, so the dirname covers every cycle.
-
-    ``--ft-log-server-log-prefix`` is deliberately excluded: the servers' own ``_root.log`` /
-    ``_leaf_N.log`` are written by the launcher redirecting each subprocess's stdout/stderr
-    (see ``_open_log``), never through a ``LogChunk``, so allowing that directory would widen
-    the boundary for no reason.
-
-    Each directory is created before being resolved. ``realpath`` of a path that does not
-    exist yet returns the path unchanged, so a directory that only later appears as (or
-    under) a symlink would resolve differently at write time and the job's own logs would
-    be rejected. Creating it first pins the resolution; the log server would create it on
-    the first chunk regardless.
-
-    Returns:
-        Deduplicated resolved directories; empty only if no log paths are configured.
-    """
-    candidates = [
-        getattr(args, 'ft_per_cycle_applog_prefix', None),
-        getattr(args, 'ft_nvrx_logfile', None),
-    ]
-    roots: List[str] = []
-    for candidate in candidates:
-        if not candidate:
-            continue
-        expanded = os.path.abspath(os.path.expanduser(candidate))
-        dirname = os.path.dirname(expanded) or os.sep
-        # Best effort: if creation fails the server will report the real error on first write.
-        with contextlib.suppress(OSError):
-            os.makedirs(dirname, exist_ok=True)
-        root = os.path.realpath(dirname)
-        if root not in roots:
-            roots.append(root)
-    return roots
-
-
-_LOG_FUNNEL_NODES_PER_LEAF = 1536  # max nodes per single log server (≈6K GPU at 4 GPUs/node)
-
-
-@dataclass(frozen=True)
-class LogFunnelPorts:
-    """Port assignments for the gRPC log funnel (single root vs N leaves + root).
-
-    Single-level (``first_level_count == 1``): one root listens on ``base_port`` and
-    clients connect there.
-
-    Two-level (``first_level_count > 1``): ``first_level_count`` leaves listen on
-    ``base_port .. base_port + N - 1``; the root (sole Lustre writer) listens on
-    ``base_port + N``. Each launcher picks a leaf using ``get_log_aggregator_shard_index(N)``
-    (SLURM array / ``SLURM_PROCID`` when present, else stable hostname hashing).
-    """
-
-    base_port: int
-    first_level_count: int
-
-    def __post_init__(self) -> None:
-        if not 1 <= self.base_port <= 65535:
-            raise ValueError(f"base_port must be a valid TCP port, got {self.base_port}")
-        if self.first_level_count < 1:
-            raise ValueError("first_level_count must be >= 1")
-        if self.first_level_count > 1:
-            root_port = self.base_port + self.first_level_count
-            if root_port > 65535:
-                raise ValueError(
-                    f"root_listen_port (base_port + first_level_count) = {root_port} exceeds "
-                    f"65535; reduce --ft-log-server-port (base {self.base_port}) or "
-                    f"--ft-log-aggregator-count ({self.first_level_count})"
-                )
-
-    @classmethod
-    def from_launcher_args(cls, args: Any) -> "LogFunnelPorts":
-        base = int(getattr(args, "ft_log_server_port", 50051))
-        n = int(getattr(args, "ft_log_aggregator_count", 0))
-        if n == 0:
-            _, max_nodes = parse_min_max_nnodes(getattr(args, "nnodes", "1"))
-            n = max(1, (max_nodes + _LOG_FUNNEL_NODES_PER_LEAF - 1) // _LOG_FUNNEL_NODES_PER_LEAF)
-            if n > 16:
-                logger.warning(
-                    f"Auto log aggregator count is {n} (max_nodes={max_nodes}); "
-                    f"head node will run {n} leaf processes (~{n * 50} MB extra RSS). "
-                    f"Override with --ft-log-aggregator-count if needed."
-                )
-        if n < 1:
-            raise ValueError(f"ft_log_aggregator_count must be >= 1, got {n}")
-        return cls(base_port=base, first_level_count=n)
-
-    @property
-    def uses_two_level(self) -> bool:
-        return self.first_level_count > 1
-
-    @property
-    def root_listen_port(self) -> int:
-        """Port bound by the process that writes to Lustre."""
-        if self.uses_two_level:
-            return self.base_port + self.first_level_count
-        return self.base_port
-
-    def leaf_listen_port(self, leaf_index: int) -> int:
-        """Port for leaf ``leaf_index`` in ``[0, first_level_count)`` (two-level only)."""
-        if not self.uses_two_level:
-            raise ValueError("leaf_listen_port is only defined when first_level_count > 1")
-        if not 0 <= leaf_index < self.first_level_count:
-            raise ValueError(
-                f"leaf_index must be in [0, {self.first_level_count}), got {leaf_index}"
-            )
-        return self.base_port + leaf_index
-
-    def client_connect_port(self) -> int:
-        """Aggregator port this launcher should use (leaf shard or single root)."""
-        if not self.uses_two_level:
-            return self.base_port
-        shard = get_log_aggregator_shard_index(self.first_level_count)
-        return self.leaf_listen_port(shard)
-
-    def listen_ports(self) -> Set[int]:
-        """All TCP ports bound by the log funnel on the TCPStore host."""
-        if not self.uses_two_level:
-            return {self.base_port}
-        return set(range(self.base_port, self.base_port + self.first_level_count + 1))
-
-
-def _validate_managed_attribution_listen_port_not_in_log_funnel(
-    managed_port: int, funnel_ports: LogFunnelPorts
-) -> None:
-    log_ports = funnel_ports.listen_ports()
-    if managed_port in log_ports:
-        sorted_ports = sorted(log_ports)
-        raise ValueError(
-            "launcher-managed attribution service port overlaps the gRPC log funnel port range: "
-            f"managed_attrsvc_listen_port={managed_port}, log_funnel_ports={sorted_ports}. "
-            "Use --ft-attribution-endpoint with an external service or use "
-            "--ft-log-server-port to choose a non-overlapping log funnel port."
-        )
-
-
-# Listen on all interfaces so peer training nodes can reach the log funnel on the TCP store host.
-_GRPC_LOG_FUNNEL_BIND_HOST = "0.0.0.0"  # nosec B104
-
-
-def _start_grpc_log_servers(
-    args: Any, log_prefix: str, funnel_ports: LogFunnelPorts
-) -> List[subprocess.Popen]:
-    """
-    On TCP store host: start root log server (Lustre writer), and optionally N leaf
-    aggregators that forward to the root. In two-level mode the root is given
-    ``2 * graceful_shutdown_timeout`` so it outlasts leaf drain after SIGTERM.
-
-    Returns:
-        Non-empty list of Popen [root] or [root, leaf0, ...] on success, [] on failure.
-    """
-    graceful_shutdown_timeout = getattr(args, 'ft_log_server_graceful_shutdown_timeout', 60.0)
-    _, max_nodes = parse_min_max_nnodes(args.nnodes)
-
-    def _open_log(path: str):
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        return open(path, 'w')
-
-    procs: List[subprocess.Popen] = []
-    try:
-        # Clients pick the destination path for every log chunk, and these servers listen
-        # on all interfaces without auth, so confine writes to the configured log
-        # directories. Raising here is caught below and reported as a startup failure, so
-        # the launcher falls back to direct file writing rather than running unconfined.
-        allowed_roots = _resolve_grpc_log_allowed_roots(args)
-        if not allowed_roots:
-            raise ValueError(
-                "cannot determine allowed log write roots for the gRPC log server(s); "
-                "expected --ft-per-cycle-applog-prefix (or --ft-nvrx-logfile) to be set"
-            )
-        allowed_root_args: List[str] = []
-        for root in allowed_roots:
-            allowed_root_args += ['--allowed-root', root]
-        logger.info(f"gRPC log server(s) confined to allowed roots: {allowed_roots}")
-
-        if not funnel_ports.uses_two_level:
-            grpc_server_log = _grpc_log_path(log_prefix, '_root.log')
-            max_workers = min(4096, max(100, max_nodes + 10))
-            fd = _open_log(grpc_server_log)
-            try:
-                # More Info: https://bandit.readthedocs.io/en/latest/plugins/b603_subprocess_without_shell_equals_true.html
-                p = subprocess.Popen(  # nosec B603
-                    [
-                        sys.executable,
-                        '-m',
-                        'nvidia_resiliency_ext.shared_utils.grpc_log_server',
-                        '--host',
-                        _GRPC_LOG_FUNNEL_BIND_HOST,
-                        '--port',
-                        str(funnel_ports.base_port),
-                        '--max-workers',
-                        str(max_workers),
-                        '--graceful-shutdown-timeout',
-                        str(graceful_shutdown_timeout),
-                        *allowed_root_args,
-                    ],
-                    stdout=fd,
-                    stderr=subprocess.STDOUT,
-                    shell=False,
-                )
-            finally:
-                fd.close()
-            logger.info(
-                f"gRPC log server started: PID={p.pid}, port={funnel_ports.base_port}, "
-                f"max_workers={max_workers} (for {max_nodes} nodes)"
-            )
-            return [p]
-
-        root_port = funnel_ports.root_listen_port
-        n = funnel_ports.first_level_count
-        root_workers = max(n + 10, 32)
-        per_leaf = max(100, (max_nodes + n - 1) // n + 100)
-        raw_leaf_chunks = int(getattr(args, 'ft_log_leaf_max_queue_chunks', -1))
-        if raw_leaf_chunks < 0:
-            max_queue = min(1_000_000, max(16_384, per_leaf * 256))
-        else:
-            max_queue = max(64, raw_leaf_chunks)
-        root_log = _grpc_log_path(log_prefix, '_root.log')
-
-        # Root must outlive leaves: leaves may wait the full leaf grace window for downstream
-        # clients before draining their queues to root; root's own grace must still be open then.
-        root_graceful_shutdown_timeout = graceful_shutdown_timeout * 2.0
-
-        root_fd = _open_log(root_log)
-        try:
-            root_p = subprocess.Popen(  # nosec B603
-                [
-                    sys.executable,
-                    '-m',
-                    'nvidia_resiliency_ext.shared_utils.grpc_log_server',
-                    '--host',
-                    _GRPC_LOG_FUNNEL_BIND_HOST,
-                    '--port',
-                    str(root_port),
-                    '--max-workers',
-                    str(root_workers),
-                    '--graceful-shutdown-timeout',
-                    str(root_graceful_shutdown_timeout),
-                    *allowed_root_args,
-                ],
-                stdout=root_fd,
-                stderr=subprocess.STDOUT,
-                shell=False,
-            )
-        finally:
-            root_fd.close()
-        procs.append(root_p)
-        logger.info(
-            f"gRPC root log server: PID={root_p.pid}, port={root_port}, max_workers={root_workers}, "
-            f"graceful_shutdown_timeout_s={root_graceful_shutdown_timeout} (2× leaf {graceful_shutdown_timeout}s)"
-        )
-
-        upstream = f'localhost:{root_port}'
-        for i in range(n):
-            leaf_port = funnel_ports.leaf_listen_port(i)
-            leaf_log = _grpc_log_path(log_prefix, f'_leaf_{i}.log')
-            lf = _open_log(leaf_log)
-            try:
-                leaf_cmd = [
-                    sys.executable,
-                    '-m',
-                    'nvidia_resiliency_ext.shared_utils.grpc_log_leaf_server',
-                    '--host',
-                    _GRPC_LOG_FUNNEL_BIND_HOST,
-                    '--port',
-                    str(leaf_port),
-                    '--upstream',
-                    upstream,
-                    '--max-workers',
-                    str(per_leaf),
-                    '--max-queue-chunks',
-                    str(max_queue),
-                    '--graceful-shutdown-timeout',
-                    str(graceful_shutdown_timeout),
-                    *allowed_root_args,
-                ]
-                lp = subprocess.Popen(  # nosec B603
-                    leaf_cmd,
-                    stdout=lf,
-                    stderr=subprocess.STDOUT,
-                    shell=False,
-                )
-            finally:
-                lf.close()
-            procs.append(lp)
-            logger.info(
-                f"gRPC leaf log server {i}: PID={lp.pid}, port={leaf_port}, "
-                f"max_workers={per_leaf}, max_queue_chunks={max_queue}, upstream={upstream}"
-            )
-
-        return procs
-    except Exception as e:
-        logger.error(f"Failed to start gRPC log server(s): {e}", exc_info=True)
-        for p in procs:
-            with contextlib.suppress(Exception):
-                p.kill()
-            with contextlib.suppress(Exception):
-                p.wait()
-        return []
-
-
-def _grpc_child_wait_timeout_after_terminate(graceful_shutdown_timeout: float) -> float:
-    """Seconds to wait after SIGTERM before SIGKILL for a gRPC funnel child.
-
-    Matches each server's graceful client-wait, ``server.stop(grace=5)``, and
-    ``wait_for_termination`` budget (see ``grpc_log_server`` / ``grpc_log_leaf_server``).
-    """
-    return float(graceful_shutdown_timeout) + 5.0 + 65.0
-
-
-def _wait_grpc_subprocess_after_terminate(p: subprocess.Popen, wait_timeout: float) -> None:
-    """Wait for one gRPC funnel child after SIGTERM; force-kill if still alive past timeout."""
-    try:
-        p.wait(timeout=wait_timeout)
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            f"gRPC server PID={p.pid} did not shut down within {wait_timeout}s, killing..."
-        )
-        with contextlib.suppress(Exception):
-            p.kill()
-        with contextlib.suppress(Exception):
-            p.wait()
-
-
-def stop_grpc_log_servers(
-    processes: List[subprocess.Popen],
-    graceful_shutdown_timeout: float,
-) -> None:
-    if not processes:
-        return
-
-    uses_two_level = len(processes) > 1
-    single_wait = _grpc_child_wait_timeout_after_terminate(graceful_shutdown_timeout)
-    if uses_two_level:
-        root_grace = graceful_shutdown_timeout * 2.0
-        leaf_wait = _grpc_child_wait_timeout_after_terminate(graceful_shutdown_timeout)
-        root_wait = _grpc_child_wait_timeout_after_terminate(root_grace)
-        wait_msg = (
-            f"leaf child wait up to {leaf_wait:.0f}s, root child up to {root_wait:.0f}s "
-            f"(ft_log_server_graceful_shutdown_timeout={graceful_shutdown_timeout}s, root uses 2×)"
-        )
-    else:
-        leaf_wait = root_wait = single_wait
-        wait_msg = (
-            f"per-process shutdown wait up to {single_wait:.0f}s "
-            f"(ft_log_server_graceful_shutdown_timeout={graceful_shutdown_timeout}s)"
-        )
-
-    logger.info(
-        "Sending SIGTERM to gRPC log funnel process(es) (root last in wait order). "
-        f"{wait_msg}. "
-        "Check gRPC root and leaf server logs for Shutdown snapshot lines: "
-        "in_memory_pending_bytes, chunk_queue_depth, still_connected_streams, etc."
-    )
-    # Terminate leaves first so they drain to root before root exits.
-    for p in reversed(processes):
-        with contextlib.suppress(Exception):
-            p.terminate()
-
-    # All processes got SIGTERM together; wait in parallel so wall time is roughly one timeout.
-    procs_to_wait = list(reversed(processes))
-    root_proc = processes[0]
-    with ThreadPoolExecutor(max_workers=max(1, len(procs_to_wait))) as pool:
-        pending_futures = [
-            pool.submit(
-                _wait_grpc_subprocess_after_terminate,
-                p,
-                root_wait if p is root_proc else leaf_wait,
-            )
-            for p in procs_to_wait
-        ]
-        for fut in as_completed(pending_futures):
-            with contextlib.suppress(Exception):
-                fut.result()
-
-    for p in processes:
-        rc = getattr(p, "returncode", None)
-        logger.info(f"gRPC log subprocess PID={p.pid} finished with returncode={rc}")
-    processes.clear()
+    endpoint = get_rdzv_endpoint(args)
+    host, _ = parse_rendezvous_endpoint(endpoint, default_port=0)
+    configs = _parse_rendezvous_config(args.rdzv_conf)
+    owns_rendezvous_endpoint = _is_store_host_from_config(host, configs)
+    if getattr(args, "ft_control_only", False) and not owns_rendezvous_endpoint:
+        raise ValueError("--ft-control-only must run on the rendezvous host (is_host=true)")
+    return owns_rendezvous_endpoint
 
 
 def run(args):
+    _validate_launch_mode(args)
+    if args.standalone:
+        # Single-node development keeps embedded control and runs the agent below.
+        args.rdzv_backend = "c10d"
+        args.rdzv_endpoint = "localhost:0"
+        args.rdzv_id = str(uuid.uuid4())
+    elif _should_start_control_supervisor(args):
+        _validate_args(args)
+        from .control_supervisor import run_control_host
+
+        raise SystemExit(run_control_host(args))
+
+    # Compute-node launchers and the supervisor's node-agent share the agent path.
     # Configure logger based on whether launcher logs should be redirected
     base_log_file = getattr(args, 'ft_per_cycle_applog_prefix', None)
-    launcher_log_file = getattr(args, 'ft_nvrx_logfile', None)
+    nvrx_logfile = getattr(args, 'ft_nvrx_logfile', None)
     launcher_pipe_read_fd = None
 
     # Validate launcher log file path is absolute if specified
-    if launcher_log_file and not os.path.isabs(launcher_log_file):
+    if nvrx_logfile and not os.path.isabs(nvrx_logfile):
         raise ValueError(
-            f"--ft-nvrx-logfile must be an absolute path, got: {launcher_log_file}. "
+            f"--ft-nvrx-logfile must be an absolute path, got: {nvrx_logfile}. "
             f"Example: /lustre/logs/launcher.log (not logs/launcher.log)"
         )
 
-    # Setup launcher logging
+    launcher_log_file = agent_log_path(nvrx_logfile)
+    # All node-agents, including the control host's child, use the derived path.
     if launcher_log_file:
         # Option 1: Redirect launcher logs via pipe → gRPC → server writes to file
         # This route launcher logs through the same infrastructure as worker logs
@@ -3931,32 +3893,13 @@ def run(args):
         # Setup logger - writes to console
         setup_logger(node_local_tmp_prefix="ftlauncher")
 
-    if args.standalone:
-        args.rdzv_backend = "c10d"
-        args.rdzv_endpoint = "localhost:0"
-        args.rdzv_id = str(uuid.uuid4())
-        logger.info(
-            "\n**************************************\n"
-            "Rendezvous info:\n"
-            "--rdzv-backend=%s "
-            "--rdzv-endpoint=%s "
-            "--rdzv-id=%s\n"
-            "**************************************\n",
-            args.rdzv_backend,
-            args.rdzv_endpoint,
-            args.rdzv_id,
-        )
-
     # Register the barrier-based FT rendezvous implementation.
     _register_ft_rdzv_handler()
     ft_hc_endpoint = getattr(args, "ft_node_health_check_endpoint", None)
     # Initialize NodeHealthCheck singleton at launcher start
     init_node_health_check(ft_hc_endpoint)
 
-    # Start gRPC log server if enabled and on TCP store host
-    # NOTE: This is now handled earlier in config_from_args() before PipeBasedLogsSpecs creation
-    # to avoid chicken-and-egg problem (logging to gRPC before server is up)
-    # Server cleanup is handled by main() to ensure final logs aren't lost
+    # Only the control supervisor starts and stops gRPC log servers.
 
     config, cmd, cmd_args = config_from_args(args, launcher_pipe_read_fd, launcher_log_file)
 
@@ -3968,7 +3911,9 @@ def run(args):
 
 @record
 def main(args=None):
-    args = parse_args(args)
+    from argparse import Namespace
+
+    args = args if isinstance(args, Namespace) else parse_args(args)
     try:
         if args.ft_nvrx_logfile:
             launcher_error_reporter.save_stderr()
@@ -3984,6 +3929,10 @@ def main(args=None):
             f"Some rank(s) exited with non-zero exit code: {e.failures}. Agent's exit code = 1"
         )
         exit_code = 1
+    except SignalException as e:
+        # Use the same signal-derived exit status on control and compute hosts.
+        exit_code = 128 + int(e.sigval)
+        logger.error("Node agent interrupted by signal %s; exit code=%s", e.sigval, exit_code)
     except Exception as e:
         launcher_error_reporter.report_exception(e)
         logger.error(
@@ -3999,15 +3948,8 @@ def main(args=None):
             # Also drain errors raised after log setup but before launch_agent() owns cleanup.
             if launcher_error_reporter.logs_specs is not None:
                 launcher_error_reporter.logs_specs.cleanup()
-            # Stop gRPC servers after the local reader has drained pending logs.
             _stop_diagnostic_collector()  # also covers failure during configuration/startup
-            global _GRPC_SERVER_PROCESSES, _ATTRIBUTION_MANAGER
-            if _GRPC_SERVER_PROCESSES:
-                grpc_graceful_shutdown_timeout = float(
-                    getattr(args, 'ft_log_server_graceful_shutdown_timeout', 60.0)
-                )
-                stop_grpc_log_servers(_GRPC_SERVER_PROCESSES, grpc_graceful_shutdown_timeout)
-
+            global _ATTRIBUTION_MANAGER
             if _ATTRIBUTION_MANAGER is not None:
                 _ATTRIBUTION_MANAGER.stop()
                 _ATTRIBUTION_MANAGER = None

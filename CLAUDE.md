@@ -20,7 +20,7 @@ poetry build -f wheel
 STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 pip install .
 ```
 
-The build process (`build.py`) compiles three proto files (`nvhcd.proto`, `log_aggregation.proto`, `nvrx_interface.proto`) and optionally builds a pybind11 CUPTI extension for straggler detection. Generated `*_pb2.py` / `*_pb2_grpc.py` files are gitignored and regenerated at build time.
+The build process (`build.py`) compiles three proto files (`nvhcd.proto`, `data_records_aggregation.proto`, `nvrx_interface.proto`) and optionally builds a pybind11 CUPTI extension for straggler detection. Generated `*_pb2.py` / `*_pb2_grpc.py` files are gitignored and regenerated at build time.
 
 Built wheels intentionally exclude source-only legacy LogSage code under
 `src/nvidia_resiliency_ext/attribution/legacy_logsage/`. Use a source checkout
@@ -68,6 +68,28 @@ pytest -s -vvv tests/straggler/unit/ -k "test_all_gather_object_calls_num or tes
 
 Functional tests (`func/`) require a multi-GPU/SLURM environment and are not run in standard CI.
 
+### Checkpointing GPU tests (`tests/checkpointing/unit/`)
+
+Tests marked `distributed`, `min_world_size(n)` or `max_world_size(n)` need a process group and
+run under torchrun; plain `pytest` skips them. Other tests are standalone: plain `pytest` runs
+them, and torchrun runs them on rank 0 only. Run both a 1-rank and a multi-rank launch to cover
+every test; each skips the tests whose world-size range excludes it.
+
+```bash
+torchrun --nproc_per_node=1 -m pytest -s tests/checkpointing/unit/
+torchrun --nproc_per_node=2 -m pytest -s tests/checkpointing/unit/
+```
+
+- A test that runs on every rank marks itself (or its module, with `pytestmark`) `distributed`,
+  and uses `min_world_size`/`max_world_size` when it needs a number of ranks; it doesn't skip
+  itself in its body.
+- Distributed tests put checkpoints in `tmp_path_dist_ckpt` or `shm_path_dist_ckpt`, a new
+  directory per test, shared by the ranks. Standalone tests use pytest's `tmp_path`; using the
+  shared directories fails.
+- Every test times out after 120 s (`pytest-timeout`, set in `pyproject.toml`), which ends the
+  run with a stack dump of each thread. Override it for one test with
+  `@pytest.mark.timeout(seconds)`.
+
 ## Architecture
 
 Source lives in `src/nvidia_resiliency_ext/`. Key modules:
@@ -114,7 +136,7 @@ Deployment assets for standalone services: `attrsvc/` (FastAPI server for LLM lo
 
 Three proto files define services:
 - `nvhcd.proto` — Rank monitor heartbeat/health check service
-- `log_aggregation.proto` — Centralized log collection
+- `data_records_aggregation.proto` — Centralized log collection, and the launchers' cycle end reports on the same streams
 - `nvrx_interface.proto` — NVRx cycle info
 
 Generated stubs are gitignored. If you modify `.proto` files, rebuild with `pip install .` or run `build.py` directly.
