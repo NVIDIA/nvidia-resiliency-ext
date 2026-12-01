@@ -60,21 +60,52 @@ class BatchOutput:
 
         The step's closing marker is preferred over the file's modification
         time, because a copied or restored directory keeps the marker and
-        loses the mtime.
+        loses the mtime. The marker carries no UTC offset, though, and slurm
+        writes it in the cluster's local time: reading it as the reader's own
+        local time puts it hours away from the mtime it is compared against,
+        and every line is then refused as belonging to no cycle. That is
+        invisible on a host set to the cluster's timezone and total inside a
+        container, which runs UTC.
+
+        So the marker is anchored to the file it came from: of the whole-hour
+        offsets, the one that places the marker nearest the mtime is the one
+        the cluster was writing in. The marker keeps its precision, and the
+        result no longer depends on the reader's timezone.
         """
+
+        try:
+            mtime = os.path.getmtime(self.path)
+        except OSError:
+            mtime = None
 
         match = _STEP_CLOSED_RE.search(self.text)
         if match is not None:
             try:
-                return datetime.datetime.strptime(
-                    match.group("iso"), "%Y-%m-%dT%H:%M:%S"
-                ).timestamp()
+                naive = datetime.datetime.strptime(match.group("iso"), "%Y-%m-%dT%H:%M:%S")
             except ValueError:
-                pass
-        try:
-            return os.path.getmtime(self.path)
-        except OSError:
-            return None
+                naive = None
+            if naive is not None:
+                if mtime is not None:
+                    as_utc = naive.replace(tzinfo=datetime.timezone.utc).timestamp()
+                    # Offsets run to 14 hours either side of UTC, and slurm
+                    # closes a step within seconds of its last write, so a gap
+                    # that rounds to a whole hour in that range is the
+                    # cluster's offset rather than a difference in when.
+                    delta = as_utc - mtime
+                    offset = round(delta / 3600.0)
+                    # A timezone is a whole number of hours and slurm closes a
+                    # step within seconds of its last write, so the gap has to
+                    # land *on* the hour to be read as an offset. A tree whose
+                    # mtimes were rewritten hours away does not, and keeps the
+                    # marker rather than having it quietly moved.
+                    if abs(offset) <= 14 and abs(delta - offset * 3600.0) <= 120.0:
+                        return as_utc - offset * 3600.0
+                # The mtime disagrees by more than any timezone - a copied or
+                # restored tree keeps the marker and loses the mtime - so the
+                # marker still wins, read as this reader's local time because
+                # nothing here says what else it could be.
+                return naive.timestamp()
+        return mtime
 
 
 def output_dir(log_path: str) -> str:
