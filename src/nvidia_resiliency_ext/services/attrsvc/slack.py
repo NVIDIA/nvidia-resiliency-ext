@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Optional, Sequence
 
@@ -54,6 +55,10 @@ from nvidia_resiliency_ext.attribution.postprocessing.slack import (
     WebClient,
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
+
+from .nvrx_launcher import launcher_log_dir
+from .sibling_evidence import cycle_job_id
+from .slurm_out import output_dir as slurm_out_dir
 
 logger = logging.getLogger(__name__)
 
@@ -283,7 +288,7 @@ def _string_list(value: Any) -> tuple[str, ...]:
     return tuple(str(v).strip() for v in value if str(v).strip())
 
 
-def _evidence_line(failure: Any) -> str:
+def _evidence_line(failure: Any, origin: Optional[tuple] = None) -> str:
     """Locate the failure: class, line, rank, phase, and its role in the cascade.
 
     This is what makes an alert actionable - it says where to look in the log and
@@ -296,7 +301,11 @@ def _evidence_line(failure: Any) -> str:
         return ""
 
     where = []
-    if failure.get("line") is not None:
+    if origin is not None:
+        # The merged-view number is past the end of the log named above, so
+        # cite the file the line was actually written in.
+        where.append(f"{origin[0]}:{origin[1]}")
+    elif failure.get("line") is not None:
         where.append(f"line {failure['line']}")
     for key, label in (("rank", "rank"), ("node", "node"), ("gpu", "gpu")):
         if failure.get(key) is not None:
@@ -627,7 +636,7 @@ def restart_agent_fields(payload: Any) -> Optional[AttributionFields]:
     return AttributionFields(
         headline=headline,
         explanation=explanation,
-        evidence=_evidence_line(primary),
+        evidence=_evidence_line(primary, appended_origin(payload, (primary or {}).get("line"))),
         status=str(root_cause.get("status") or "").strip(),
         plausible_causes=_string_list(root_cause.get("plausible_causes")),
         missing_evidence=_string_list(root_cause.get("missing_evidence")),
@@ -711,6 +720,56 @@ def run_name_from_log_path(log_path: str, job_id: str = "") -> str:
 EXCERPT_LINES = 3
 #: Long lines are usually a serialized payload; keep the alert readable.
 EXCERPT_MAX_CHARS = 220
+
+
+#: Lines the probes append carry where they came from, as ``[origin:line]``.
+#: Without resolving it an alert cites a line number past the end of the log it
+#: names, and a reader who opens that log finds nothing there.
+_APPENDED_ORIGIN_RE = re.compile(r"^\[(?P<origin>[^\]\s]+?):(?P<line>\d+)\]")
+
+
+def appended_origin(payload: Any, line_number: Any) -> Optional[tuple]:
+    """Where an appended evidence line was actually written, or ``None``.
+
+    The merged view numbers appended lines past the end of the application
+    log, so the number alone sends a reader to a line that does not exist.
+    The origin is carried in the line's own text, which is what the model
+    quotes back, so it is read from there rather than threaded through L0.
+    """
+
+    line_number = _int_or_none(line_number)
+    if not isinstance(payload, Mapping) or line_number is None:
+        return None
+    assessment = payload.get("l1_assessment")
+    items = assessment.get("evidence") if isinstance(assessment, Mapping) else None
+    for item in items or ():
+        if not isinstance(item, Mapping) or _int_or_none(item.get("line")) != line_number:
+            continue
+        match = _APPENDED_ORIGIN_RE.match(str(item.get("quote") or ""))
+        if match:
+            return match.group("origin"), int(match.group("line"))
+    return None
+
+
+def resolve_origin_path(log_path: str, origin: str) -> str:
+    """The file an ``origin`` names, or ``""`` when it cannot be placed.
+
+    Only the launcher tree is resolvable: the scheduler's own output is read
+    from ``slurm_out`` beside the log, and the nvrx logs sit under the job.
+    """
+
+    if not log_path or not origin:
+        return ""
+    name = os.path.basename(origin)
+    head = origin.split("/", 1)[0]
+    if head == "nvrx":
+        job_id = cycle_job_id(log_path)
+        if not job_id:
+            return ""
+        return os.path.join(launcher_log_dir(log_path, job_id), name)
+    if head == "slurm_out":
+        return os.path.join(slurm_out_dir(log_path), name)
+    return ""
 
 
 def log_excerpt(log_path: str, line_number: Any, count: int = EXCERPT_LINES) -> list:
@@ -868,10 +927,23 @@ def format_details(
         sections.append(f"*Why {result.recommendation.action}:*\n{bullets}")
     if fields.evidence:
         sections.append(f"*Evidence:* {fields.evidence}")
-    excerpt = log_excerpt(result.log_path or "", primary_failure_line(result))
+    # An appended line is quoted from the file it was written in, not from the
+    # application log, whose last line the merged number is already past.
+    line_number = primary_failure_line(result)
+    origin = appended_origin(result.result, line_number)
+    excerpt_path = result.log_path or ""
+    excerpt_label = "*Log at the failure:*"
+    if origin is not None:
+        resolved = resolve_origin_path(excerpt_path, origin[0])
+        if resolved:
+            excerpt_path, line_number = resolved, origin[1]
+            # Name the file in full: it is not the log the alert opened with,
+            # and the point of the quote is that it can be opened.
+            excerpt_label = f"*Log at the failure* _(from_ `{resolved}`_)_:"
+    excerpt = log_excerpt(excerpt_path, line_number)
     if excerpt:
         quoted = "\n".join(excerpt)
-        sections.append(f"*Log at the failure:*\n```{quoted}```")
+        sections.append(f"{excerpt_label}\n```{quoted}```")
     if fields.show_alternatives:
         if fields.plausible_causes:
             causes = "\n".join(f"  • {c}" for c in fields.plausible_causes)

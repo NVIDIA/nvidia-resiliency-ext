@@ -1602,3 +1602,66 @@ def test_describe_names_every_channel(monkeypatch):
     assert "channel: #only" in one.describe()
     many = _notifier(monkeypatch, channels=("#one", "#two"))
     assert "channels: #one, #two" in many.describe()
+
+
+def test_an_appended_line_is_cited_where_it_was_written(tmp_path):
+    """A merged-view number points past the end of the log the alert names.
+
+    The probes append their lines after the application log's last line, so
+    citing that number sends a reader to a line the file does not have. The
+    origin travels in the line's own text, which is what gets quoted back.
+    """
+
+    payload = {
+        "primary_failure": {"failure_class": "nvrx_section_timeout_kill", "line": 329910},
+        "l1_assessment": {
+            "evidence": [
+                {"line": 247507, "quote": "[rank5267] recvValue failed: Connection reset by peer"},
+                {
+                    "line": 329910,
+                    "quote": (
+                        "[nvrx/nvrx_7000001_date_26-01-01_time_00-00-00.log:327523] "
+                        "Rank monitor sent SIGCONT then SIGKILL to the rank"
+                    ),
+                },
+            ]
+        },
+    }
+
+    origin = slack_mod.appended_origin(payload, 329910)
+
+    assert origin == ("nvrx/nvrx_7000001_date_26-01-01_time_00-00-00.log", 327523)
+    cited = slack_mod._evidence_line(payload["primary_failure"], origin)
+    assert "nvrx/nvrx_7000001_date_26-01-01_time_00-00-00.log:327523" in cited
+    assert "line 329910" not in cited, "the merged-view number is what misleads"
+
+
+def test_a_line_the_log_really_holds_keeps_its_own_number():
+    """Only appended lines carry an origin; ordinary ones are cited as-is."""
+
+    payload = {
+        "primary_failure": {"failure_class": "observed_exception", "line": 247507},
+        "l1_assessment": {"evidence": [{"line": 247507, "quote": "RuntimeError: boom"}]},
+    }
+
+    assert slack_mod.appended_origin(payload, 247507) is None
+    assert "line 247507" in slack_mod._evidence_line(payload["primary_failure"], None)
+
+
+def test_the_origin_resolves_to_the_file_that_holds_the_line(tmp_path):
+    """Both probe families write beside the log, in places with a convention."""
+
+    log = tmp_path / "myexperiment" / "logs" / "run_7000001_date_26-01-01_time_00-00-00_cycle1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("x\n")
+
+    nvrx = slack_mod.resolve_origin_path(
+        str(log), "nvrx/nvrx_7000001_date_26-01-01_time_00-00-00.log"
+    )
+    batch = slack_mod.resolve_origin_path(str(log), "slurm_out/slurm-7000001_0.out")
+
+    assert nvrx.endswith(
+        "myexperiment/nvrx/7000001/logs/nvrx_7000001_date_26-01-01_time_00-00-00.log"
+    )
+    assert batch.endswith("myexperiment/slurm_out/slurm-7000001_0.out")
+    assert slack_mod.resolve_origin_path(str(log), "somewhere/else.log") == ""
