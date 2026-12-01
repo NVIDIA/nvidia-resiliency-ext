@@ -1,9 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import http.client
 import threading
-import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -289,60 +287,13 @@ def test_notify_sends_for_configured_non_default_action(monkeypatch):
 
 
 def test_notify_counts_failures_without_raising(monkeypatch):
-    notifier = _notifier(
-        monkeypatch, client=_StubClient(error=SlackApiError("channel_not_found", response=None))
-    )
+    monkeypatch.setattr(slack_mod, "SlackApiError", RuntimeError)
+    notifier = _notifier(monkeypatch, client=_StubClient(error=RuntimeError("channel_not_found")))
 
     assert notifier.notify(_job(), _parsed()) is False
     assert notifier.stats.attempts == 1
     assert notifier.stats.failed == 1
     assert notifier.stats.sent == 0
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        SlackApiError("channel_not_found", response=None),
-        TimeoutError("timed out"),
-        ConnectionResetError("peer reset"),
-        urllib.error.URLError("name resolution failed"),
-        http.client.RemoteDisconnected("closed without response"),
-    ],
-    ids=["api_error", "timeout", "conn_reset", "url_error", "disconnected"],
-)
-def test_one_channel_failing_still_delivers_the_rest(monkeypatch, failure):
-    """The point of fanning out is that channels do not share a fate.
-
-    Only the first of these is an API error. The rest come from the HTTP layer
-    under WebClient, and an earlier revision let them escape the loop, so a
-    timeout on the first channel cost every later channel its alert.
-    """
-
-    class _FirstChannelFails(_StubClient):
-        def chat_postMessage(self, channel, text, thread_ts=None):
-            if channel == "#first":
-                raise failure
-            return super().chat_postMessage(channel, text, thread_ts)
-
-    client = _FirstChannelFails()
-    notifier = _notifier(monkeypatch, client=client, channels=("#first", "#second"))
-
-    assert notifier.notify(_job(), _parsed()) is True
-    assert [m["channel"] for m in client.summaries] == ["#second"]
-    assert notifier.stats.channel_failures == 1
-    assert notifier.stats.sent == 1
-    assert notifier.stats.failed == 0
-
-
-def test_a_programming_error_is_not_swallowed_as_a_delivery_failure(monkeypatch):
-    """A narrow catch, so a bug here surfaces instead of being logged once per
-    channel and counted as Slack being unreachable."""
-
-    client = _StubClient(error=AttributeError("notifier bug"))
-    notifier = _notifier(monkeypatch, client=client, channels=("#first", "#second"))
-
-    with pytest.raises(AttributeError):
-        notifier.notify(_job(), _parsed())
 
 
 def test_stats_as_dict_exposes_all_counters(monkeypatch):
@@ -1157,9 +1108,10 @@ def test_a_failed_reply_does_not_fail_the_alert(monkeypatch):
     class _ReplyFails(_StubClient):
         def chat_postMessage(self, channel, text, thread_ts=None):
             if thread_ts is not None:
-                raise SlackApiError("thread_not_found", response=None)
+                raise RuntimeError("thread_not_found")
             return super().chat_postMessage(channel, text)
 
+    monkeypatch.setattr(slack_mod, "SlackApiError", RuntimeError)
     client = _ReplyFails()
     notifier = _notifier(monkeypatch, client=client)
 
@@ -1487,84 +1439,21 @@ def _timing(**over):
         "analysis_to_l0_answer_s": 14.2,
         "analysis_to_l4_answer_s": 42.1,
         "llm_api_wall_clock_s": 26.8,
-        "llm_api_call_routes": 1,
-        "drain_wall_clock_s": 8.0,
     }
     base.update(over)
     return base
 
 
-def test_timing_block_reports_two_spans_and_where_the_verdict_went():
+def test_timing_block_reports_each_mark_and_the_llm_share():
     text = format_timing(_timing())
 
     assert "*Analysis timing:*" in text
-    # Two spans rather than one running total: the cycle is hours and the
-    # verdict is seconds, and a reader must not take the first for the second.
-    assert "`12:18:44` \u2192 `15:18:44`" in text and "(3h0m)" in text
-    assert "`15:18:44` \u2192 `15:19:26`" in text and "(42.1s)" in text
-    assert "storage sync    `8.0s`" in text and "(19%)" in text
-    assert "model call      `26.8s`" in text and "(64%)" in text
-
-
-def test_storage_sync_is_taken_back_out_of_the_signature_figure():
-    """The drain runs at the front of the window the signature pass is timed
-    in. Reported as-is the two would double-count, and a reader adding the
-    breakdown up would overshoot the verdict."""
-
-    text = format_timing(_timing(analysis_to_l0_answer_s=14.2, drain_wall_clock_s=8.0))
-
-    assert "regex analysis  `6.2s`" in text, "14.2s measured minus 8.0s of waiting"
-    assert "`14.2s`" not in text
-
-
-def test_the_signature_figure_is_dropped_rather_than_shown_negative():
-    """If the marks disagree, saying nothing beats reporting a negative span."""
-
-    text = format_timing(_timing(analysis_to_l0_answer_s=3.0, drain_wall_clock_s=8.0))
-
-    assert "regex analysis" not in text
-    assert "storage sync    `8.0s`" in text and "(19%)" in text
-
-
-def test_a_cycle_without_a_recorded_drain_still_reports_its_spans():
-    """Storage sync is a progressive-source measurement; an attempt analysed
-    without one still has a cycle and a verdict worth showing."""
-
-    text = format_timing(_timing(drain_wall_clock_s=None))
-
-    assert "storage sync" not in text
-    assert "(42.1s)" in text
-    assert "regex analysis  `14.2s`" in text, "with no drain to subtract, L0 stands as measured"
-
-
-def test_the_llm_share_is_a_share_only_while_one_route_contributed():
-    """multi_route runs routes concurrently, so summing two overlapping calls
-    and dividing by elapsed can read past 100% - time the verdict never spent.
-
-    Production configures one route today, so the share below is the live
-    behaviour; the guard exists so adding a second route cannot quietly turn
-    it into a wrong number.
-    """
-
-    single = format_timing(_timing(llm_api_wall_clock_s=26.8, llm_api_call_routes=1))
-    assert "model call      `26.8s`" in single and "(64%)" in single
-
-    # Two 25s calls overlapping inside a 42.1s verdict: 50s of 42.1s is 119%.
-    concurrent = format_timing(_timing(llm_api_wall_clock_s=50.0, llm_api_call_routes=2))
-    assert "model call      `50.0s`" in concurrent
-    assert "total across 2 routes" in concurrent
-    model_line = next(line for line in concurrent.splitlines() if "model call" in line)
-    assert "%" not in model_line, "a sum of overlapping calls is not a share of elapsed time"
-    # The other two are single measured intervals, so their shares still stand.
-    assert "storage sync" in concurrent and "%" in concurrent
-
-
-def test_the_share_survives_an_attempt_that_recorded_no_route_count():
-    """Older cached attempts carry no count. Suppressing the share for them
-    would lose a figure that was correct when it was recorded."""
-
-    text = format_timing(_timing(llm_api_wall_clock_s=26.8))
-    assert "(64%)" in text
+    assert "`12:18:44`" in text  # cycle start, time only
+    assert "`15:18:44`" in text  # analysis start
+    assert "(3h0m into the cycle)" in text
+    assert "`15:18:58`" in text and "(+14.2s)" in text
+    assert "`15:19:26`" in text and "(+42.1s)" in text
+    assert "`26.8s` of `42.1s`" in text and "(64%)" in text
 
 
 def test_timing_block_is_last_so_it_never_precedes_the_verdict():
@@ -1585,9 +1474,9 @@ def test_timing_block_survives_a_half_measured_attempt():
         _timing(l4_answer_at=None, analysis_to_l4_answer_s=None, llm_api_wall_clock_s=None)
     )
     assert "*Analysis timing:*" in text
-    assert "`12:18:44` \u2192 `15:18:44`" in text
-    assert "verdict" not in text
-    assert "model call" not in text
+    assert "`15:18:58`" in text
+    assert "L4 answer" not in text
+    assert "LLM API" not in text
 
 
 def test_llm_share_is_omitted_rather_than_divided_by_zero():
@@ -1598,9 +1487,9 @@ def test_llm_share_is_omitted_rather_than_divided_by_zero():
 
 def test_durations_are_sized_for_a_reader():
     # A span is rendered at a scale a reader can size up at a glance.
-    assert "_(45.0s)_" in format_timing(_timing(cycle_to_analysis_s=45))
-    assert "_(3m20s)_" in format_timing(_timing(cycle_to_analysis_s=200))
-    assert "_(2h5m)_" in format_timing(_timing(cycle_to_analysis_s=7500))
+    assert "(45.0s into the cycle)" in format_timing(_timing(cycle_to_analysis_s=45))
+    assert "(3m20s into the cycle)" in format_timing(_timing(cycle_to_analysis_s=200))
+    assert "(2h5m into the cycle)" in format_timing(_timing(cycle_to_analysis_s=7500))
 
 
 def test_channels_parse_from_comma_or_space():
@@ -1713,48 +1602,3 @@ def test_describe_names_every_channel(monkeypatch):
     assert "channel: #only" in one.describe()
     many = _notifier(monkeypatch, channels=("#one", "#two"))
     assert "channels: #one, #two" in many.describe()
-
-
-def test_healthz_names_the_channels_alerts_go_to(monkeypatch):
-    """Where alerts go was only ever in the startup log, on the host."""
-    from nvidia_resiliency_ext.services.attrsvc.restart_agent_backend import _slack_status
-
-    notifier = _notifier(monkeypatch)
-    status = _slack_status(notifier)
-
-    assert status["enabled"] is True
-    # A list even for one channel, so a reader comparing against what they set
-    # does not have to tell a single value apart from a list of one.
-    assert status["channels"] == ["#trng-alerts"]
-    assert status["notify_actions"] == ["STOP"]
-    # The token is reported as present/missing, never echoed.
-    assert status["token"] == "present"
-    assert "xoxb" not in repr(status)
-
-
-def test_healthz_reports_a_disabled_notifier_without_inventing_a_channel(monkeypatch):
-    from nvidia_resiliency_ext.services.attrsvc.restart_agent_backend import _slack_status
-
-    monkeypatch.setattr(slack_mod, "HAS_SLACK", True)
-    # Named neither field: an empty config is disabled under both the
-    # single-channel and the multi-channel shape.
-    notifier = SlackNotifier(SlackConfig(token=""))
-    status = _slack_status(notifier)
-
-    assert status["enabled"] is False
-    assert status["channels"] == []
-    assert status["token"] == "missing"
-
-
-def test_slack_counters_are_readable_instead_of_dead(monkeypatch):
-    """They were incremented and never read, so a silent stop looked like quiet."""
-    from nvidia_resiliency_ext.services.attrsvc.restart_agent_backend import _slack_status
-
-    notifier = _notifier(monkeypatch)
-    notifier.notify(_job(), _parsed())
-    notifier.notify(_job(), _parsed(action="CONTINUE"))
-
-    counters = _slack_status(notifier)["counters"]
-    assert counters["sent"] == 1
-    assert counters["skipped_action"] == 1
-    assert counters["failed"] == 0

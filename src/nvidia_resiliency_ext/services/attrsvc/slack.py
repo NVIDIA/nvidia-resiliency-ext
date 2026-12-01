@@ -35,7 +35,6 @@ still guarded so a stripped install degrades rather than fails.
 
 from __future__ import annotations
 
-import http.client
 import logging
 import os
 from dataclasses import dataclass, field
@@ -52,27 +51,9 @@ from nvidia_resiliency_ext.attribution.orchestration.types import (
 from nvidia_resiliency_ext.attribution.postprocessing.slack import (
     HAS_SLACK,
     SlackApiError,
-    SlackClientError,
     WebClient,
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
-
-# Failures that cost one channel its alert and must not cost the others theirs.
-# ``SlackClientError`` is the base of every error the SDK raises itself, but a
-# connection timeout or a dropped socket is not one of them, and the HTTP layer
-# under WebClient raises those: ``OSError`` is the base of ``URLError``,
-# ``SSLError``, ``TimeoutError`` and the ``ConnectionError`` family, and
-# ``http.client`` keeps its own tree outside it.
-#
-# Deliberately not ``Exception``. A bug in this module should surface, not be
-# logged once per channel and swallowed, and a broad catch here would quietly
-# absorb whatever a future signal handler chose to raise.
-_DELIVERY_ERRORS: tuple[type[BaseException], ...] = (
-    SlackClientError,
-    OSError,
-    http.client.HTTPException,
-)
-
 
 logger = logging.getLogger(__name__)
 
@@ -817,95 +798,43 @@ def _compact_duration(seconds: Any) -> str:
 def format_timing(timing: Optional[Mapping[str, Any]]) -> str:
     """How long the verdict took, as the thread reply's closing block.
 
-    Two spans, not one running total. The cycle's own length is hours and the
-    verdict's is seconds, so collapsing them would present the training run's
-    duration as though it were how long this service took to answer.
-
-    Under the verdict, where that time actually went. Storage sync is broken
-    out because it is waiting for the log to finish landing on shared storage
-    rather than work this service is doing, and on a slow filesystem it can
-    dominate everything else. It runs at the front of the same window the
-    signature pass is measured in, so the signature figure has it subtracted
-    out; left in, the two would double-count and a reader adding them up would
-    overshoot the verdict.
+    Kept out of the channel line, which is deliberately one scannable line per
+    alert. The cycle start and the analysis start are separate bullets because
+    only the second one begins any analysis: collapsing them would present the
+    training cycle's own length as though it were how long a verdict took.
     """
     if not isinstance(timing, Mapping):
         return ""
-
-    def number(key: str) -> float | None:
-        value = timing.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return None
-        return float(value)
-
+    l4_s = timing.get("analysis_to_l4_answer_s")
     bullets: list[str] = []
 
-    cycle_from = _clock(timing.get("cycle_started_at"))
-    cycle_to = _clock(timing.get("analysis_started_at"))
-    cycle_len = _compact_duration(number("cycle_to_analysis_s"))
-    if cycle_from and cycle_to:
-        suffix = f"  _({cycle_len})_" if cycle_len else ""
-        bullets.append(f"  • cycle      `{cycle_from}` → `{cycle_to}`{suffix}")
-    elif cycle_from:
-        bullets.append(f"  • cycle      `{cycle_from}`")
+    cycle_at = _clock(timing.get("cycle_started_at"))
+    if cycle_at:
+        bullets.append(f"  • cycle started     `{cycle_at}`")
+    started_at = _clock(timing.get("analysis_started_at"))
+    if started_at:
+        into = _compact_duration(timing.get("cycle_to_analysis_s"))
+        suffix = f"  _({into} into the cycle)_" if into else ""
+        bullets.append(f"  • analysis started  `{started_at}`{suffix}")
+    for label, at_key, delta_key in (
+        ("L0 answer       ", "l0_answer_at", "analysis_to_l0_answer_s"),
+        ("L4 answer       ", "l4_answer_at", "analysis_to_l4_answer_s"),
+    ):
+        at = _clock(timing.get(at_key))
+        if not at:
+            continue
+        delta = _compact_duration(timing.get(delta_key))
+        suffix = f"  _(+{delta})_" if delta else ""
+        bullets.append(f"  • {label}  `{at}`{suffix}")
 
-    verdict_to = _clock(timing.get("l4_answer_at"))
-    verdict_s = number("analysis_to_l4_answer_s")
-    verdict_len = _compact_duration(verdict_s)
-    if cycle_to and verdict_to:
-        suffix = f"  _({verdict_len})_" if verdict_len else ""
-        bullets.append(f"  • verdict    `{cycle_to}` → `{verdict_to}`{suffix}")
-    elif verdict_to:
-        bullets.append(f"  • verdict    `{verdict_to}`")
-
-    breakdown: list[str] = []
-
-    def share(seconds: float | None) -> str:
-        """What fraction of the verdict this step took.
-
-        The three shares do not add to 100: grounding, attempt history and
-        policy run between the model call and the answer and are not broken
-        out. The remainder is real time, not rounding.
-        """
-        if seconds is None or verdict_s is None or verdict_s <= 0:
-            return ""
-        return f"  _({seconds / verdict_s * 100:.0f}%)_"
-
-    drain_s = number("drain_wall_clock_s")
-    drain = _compact_duration(drain_s)
-    if drain:
-        breakdown.append(f"      · storage sync    `{drain}`{share(drain_s)}")
-
-    # Measured from the terminal mark, so it contains the drain. The two phases
-    # are strictly serial - the drain returns before the analysis call that
-    # carries the ready callback is made - so taking the drain back out leaves
-    # the interval from the log settling to this stage finishing. Reported as
-    # measured, the two lines would double-count and a reader adding the
-    # breakdown up would overshoot the verdict.
-    l0_s = number("analysis_to_l0_answer_s")
-    if l0_s is not None and drain_s is not None:
-        l0_s = l0_s - drain_s if l0_s >= drain_s else None
-    regex_s = _compact_duration(l0_s)
-    if regex_s:
-        breakdown.append(f"      · regex analysis  `{regex_s}`{share(l0_s)}")
-
-    llm_s = number("llm_api_wall_clock_s")
+    llm_s = timing.get("llm_api_wall_clock_s")
     llm = _compact_duration(llm_s)
     if llm:
-        line = f"      · model call      `{llm}`"
-        # Unlike the two above, this one can be a sum of overlapping intervals:
-        # routes run concurrently, so two 30s calls inside a 40s verdict would
-        # read as 150% - time the verdict never spent. With more than one
-        # contributor, say what the number is instead of what fraction it is.
-        routes = timing.get("llm_api_call_routes")
-        concurrent = isinstance(routes, int) and not isinstance(routes, bool) and routes > 1
-        if concurrent:
-            line += f"  _(total across {routes} routes)_"
-        else:
-            line += share(llm_s)
-        breakdown.append(line)
+        line = f"  • LLM API           `{llm}`"
+        if isinstance(l4_s, (int, float)) and not isinstance(l4_s, bool) and l4_s > 0:
+            line += f" of `{_compact_duration(l4_s)}`  _({llm_s / l4_s * 100:.0f}%)_"
+        bullets.append(line)
 
-    bullets.extend(breakdown)
     if not bullets:
         return ""
     return "*Analysis timing:*\n" + "\n".join(bullets)
@@ -1040,17 +969,16 @@ class SlackNotifier:
         # into a second channel with the first one's ``ts`` would either fail or
         # attach the detail to an unrelated message.
         #
-        # Delivery failures are caught per channel, not just ``SlackApiError``:
-        # a connection timeout is not an API error, and letting one escape
-        # would cost every channel after it an alert the others received - the
-        # whole point of fanning out is that the channels do not share a fate.
-        # ``_DELIVERY_ERRORS`` says why that is a named set and not ``Exception``.
+        # Every failure here is caught, not just ``SlackApiError``. A connection
+        # timeout is not an API error, and letting one escape would cost every
+        # channel after it an alert the others received - the whole point of
+        # fanning out is that the channels do not share a fate.
         self.stats.attempts += 1
         delivered = 0
         for channel in self.config.channels:
             try:
                 posted = self._web_client().chat_postMessage(channel=channel, text=summary)
-            except _DELIVERY_ERRORS as e:
+            except Exception as e:
                 self.stats.channel_failures += 1
                 logger.error(
                     f"[{identity.job_id}] Slack notification to {channel} failed: "
@@ -1068,7 +996,7 @@ class SlackNotifier:
                     self._web_client().chat_postMessage(
                         channel=channel, thread_ts=thread_ts, text=details
                     )
-                except _DELIVERY_ERRORS as e:
+                except Exception as e:
                     logger.warning(
                         f"[{identity.job_id}] Slack detail reply to {channel} failed: "
                         f"{type(e).__name__}: {e}"
