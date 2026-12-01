@@ -32,6 +32,7 @@ DEFAULT_RETRY_POLICY: Mapping[str, Any] = MappingProxyType(
 REJECTED_ITERATION_RETRY_THEN_SKIP_CONTEXT_ID = "rejected_iteration_retry_then_skip"
 CUDA_OOM_NO_RETRY_CONTEXT_ID = "cuda_oom_no_retry"
 PORT_BIND_CONFIRMATION_RETRY_CONTEXT_ID = "port_bind_confirmation_retry"
+HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID = "host_oom_confirmation_retry"
 L1_CATEGORY_CONFIRMED_RESTART_CONTEXT_ID = "l1_category_confirmed_restart"
 DEFAULT_POLICY_CONTEXTS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
     {
@@ -50,6 +51,12 @@ DEFAULT_POLICY_CONTEXTS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
             {
                 "enabled": True,
                 "allowed_retries": 2,
+            }
+        ),
+        HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID: MappingProxyType(
+            {
+                "enabled": True,
+                "allowed_retries": 1,
             }
         ),
         L1_CATEGORY_CONFIRMED_RESTART_CONTEXT_ID: MappingProxyType(
@@ -189,6 +196,14 @@ class HistoryMatchScope(str, Enum):
     SAME_JOB_NO_PROGRESS = "same_job_no_progress"
     SAME_JOB_UNKNOWN_PROGRESS = "same_job_unknown_progress"
     REJECTED_ITERATION_SIGNATURE = "rejected_iteration_signature"
+    # Prior attempts of the same job that L0 confirmed were host-OOM killed,
+    # whatever each of them went on to select as its cause. Host OOM is the
+    # one failure where the confirmation is deterministic and the selection
+    # is not: across three cycles of one job the grounded primary was the OOM
+    # record, then an NCCL cascade, then a bare traceback, so a scope keyed on
+    # identity counted zero prior attempts every time and the budget never
+    # closed.
+    HOST_OOM_SAME_JOB = "host_oom_same_job"
 
 
 class RetryPolicyRule(str, Enum):
@@ -199,6 +214,7 @@ class RetryPolicyRule(str, Enum):
     CUDA_OOM_NO_RETRY = "cuda_oom_no_retry"
     PORT_BIND_CONFIRMATION_RETRY = "port_bind_confirmation_retry"
     REJECTED_ITERATION_RETRY_THEN_SKIP = "rejected_iteration_retry_then_skip"
+    HOST_OOM_CONFIRMATION_RETRY = "host_oom_confirmation_retry"
 
 
 class FailureClassifier(str, Enum):
@@ -288,6 +304,10 @@ class AttemptFailureFacts:
     identity_anchor_reason: str | None = None
     failure_iteration: int | None = None
     classifiers: Sequence[str] = field(default_factory=tuple)
+    #: What L0 confirmed about this attempt, by registry id. Unlike
+    #: ``classifiers``, which describe the line that was selected, these
+    #: describe the log, so they survive a different selection next cycle.
+    cause_confirmations: Sequence[str] = field(default_factory=tuple)
     affected_entity: AffectedEntity | None = None
     faulting_rank: str | None = None
     faulting_node: str | None = None
@@ -328,6 +348,11 @@ class AttemptFailureFacts:
         if any(not isinstance(item, str) or not item for item in self.classifiers):
             raise TypeError("classifiers items must be non-empty strings")
         object.__setattr__(self, "classifiers", tuple(sorted(set(self.classifiers))))
+        if any(not isinstance(item, str) or not item for item in self.cause_confirmations):
+            raise TypeError("cause_confirmations items must be non-empty strings")
+        object.__setattr__(
+            self, "cause_confirmations", tuple(sorted(set(self.cause_confirmations)))
+        )
         if self.root_observer_ranks is not None:
             object.__setattr__(
                 self,
@@ -641,6 +666,31 @@ class PortBindConfirmationRetryConfig:
 
 
 @dataclass(frozen=True)
+class HostOomConfirmationRetryConfig:
+    """How many times a job may be restarted after a confirmed host OOM.
+
+    One, by default. Host memory exhaustion is deterministic for the same
+    job and configuration, so an unchanged retry is expected to hit the same
+    ceiling; one restart covers the case where something on the node, rather
+    than the job, was using the memory.
+    """
+
+    enabled: bool = True
+    allowed_retries: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise TypeError("host_oom_confirmation_retry.enabled must be boolean")
+        if isinstance(self.allowed_retries, bool) or not isinstance(self.allowed_retries, int):
+            raise TypeError("host_oom_confirmation_retry.allowed_retries must be an integer")
+        if self.allowed_retries < 0:
+            raise ValueError("host_oom_confirmation_retry.allowed_retries must not be negative")
+
+    def to_payload(self) -> dict[str, Any]:
+        return _to_payload(self)
+
+
+@dataclass(frozen=True)
 class L1CategoryConfirmedRestartConfig:
     """Two-way L1 category override for a base_rule that would have STOPed.
 
@@ -679,6 +729,9 @@ class PolicyContextConfig:
     l1_category_confirmed_restart: L1CategoryConfirmedRestartConfig = field(
         default_factory=L1CategoryConfirmedRestartConfig
     )
+    host_oom_confirmation_retry: HostOomConfirmationRetryConfig = field(
+        default_factory=HostOomConfirmationRetryConfig
+    )
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any] | None) -> "PolicyContextConfig":
@@ -687,6 +740,7 @@ class PolicyContextConfig:
         port_bind = configured[PORT_BIND_CONFIRMATION_RETRY_CONTEXT_ID]
         context = configured[REJECTED_ITERATION_RETRY_THEN_SKIP_CONTEXT_ID]
         l1_cat_restart = configured[L1_CATEGORY_CONFIRMED_RESTART_CONTEXT_ID]
+        host_oom = configured[HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID]
         return cls(
             cuda_oom_no_retry=CudaOomNoRetryConfig(
                 enabled=bool(cuda_oom["enabled"]),
@@ -703,6 +757,10 @@ class PolicyContextConfig:
                 enabled=bool(l1_cat_restart["enabled"]),
                 allowed_retries=int(l1_cat_restart["allowed_retries"]),
             ),
+            host_oom_confirmation_retry=HostOomConfirmationRetryConfig(
+                enabled=bool(host_oom["enabled"]),
+                allowed_retries=int(host_oom["allowed_retries"]),
+            ),
         )
 
     def to_payload(self) -> dict[str, Any]:
@@ -717,6 +775,7 @@ class PolicyContextConfig:
             L1_CATEGORY_CONFIRMED_RESTART_CONTEXT_ID: (
                 self.l1_category_confirmed_restart.to_payload()
             ),
+            HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID: (self.host_oom_confirmation_retry.to_payload()),
         }
 
 
@@ -1131,6 +1190,12 @@ class DecisionEvidence:
     locality: Mapping[str, Any] = field(default_factory=dict)
     coverage_lossiness: Mapping[str, Any] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
+    #: Registry ids of the cause confirmations L0 found, independent of what
+    #: was selected as the cause. A confirmation says the log contains proof
+    #: of a mechanism; which line ends up carrying the verdict is a separate
+    #: question, and one the model can answer differently on two cycles of
+    #: the same failure.
+    cause_confirmations: Sequence[str] = field(default_factory=tuple)
     schema_version: str = DECISION_EVIDENCE_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -1146,6 +1211,9 @@ class DecisionEvidence:
             "provenance",
         ):
             object.__setattr__(self, name, freeze_json_value(getattr(self, name)))
+        object.__setattr__(
+            self, "cause_confirmations", tuple(sorted(set(self.cause_confirmations)))
+        )
 
     def to_payload(self) -> dict[str, Any]:
         return _to_payload(self)
@@ -1214,9 +1282,13 @@ class HistoryProgressComparison:
     affected_entity_relation: str = AffectedEntityRelation.UNKNOWN.value
     same_root_observer_count: bool = False
     same_unattributed_root_occurrence_count: bool = False
+    prior_cause_confirmations: Sequence[str] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "dimension_comparisons", tuple(self.dimension_comparisons))
+        object.__setattr__(
+            self, "prior_cause_confirmations", tuple(sorted(set(self.prior_cause_confirmations)))
+        )
         object.__setattr__(
             self,
             "prior_attempt_progress",
@@ -1671,6 +1743,19 @@ def normalize_policy_contexts(value: Any) -> Mapping[str, Mapping[str, Any]]:
         raise ValueError(
             "policy_contexts.l1_category_confirmed_restart.allowed_retries must not be negative"
         )
+
+    host_oom = result[HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID]
+    if not isinstance(host_oom["enabled"], bool):
+        raise TypeError("policy_contexts.host_oom_confirmation_retry.enabled must be boolean")
+    host_oom_allowed_retries = host_oom["allowed_retries"]
+    if isinstance(host_oom_allowed_retries, bool) or not isinstance(host_oom_allowed_retries, int):
+        raise TypeError(
+            "policy_contexts.host_oom_confirmation_retry.allowed_retries must be an integer"
+        )
+    if host_oom_allowed_retries < 0:
+        raise ValueError(
+            "policy_contexts.host_oom_confirmation_retry.allowed_retries must not be negative"
+        )
     return result
 
 
@@ -1871,6 +1956,18 @@ def _attempt_failure_facts(
             f"attempt records[{index}].{field_prefix}.classifiers items "
             "must be non-empty strings"
         )
+    confirmations_value = value.get("cause_confirmations", ())
+    if not isinstance(confirmations_value, Sequence) or isinstance(
+        confirmations_value, (str, bytes)
+    ):
+        raise TypeError(
+            f"attempt records[{index}].{field_prefix}.cause_confirmations must be an array"
+        )
+    if any(not isinstance(item, str) or not item for item in confirmations_value):
+        raise TypeError(
+            f"attempt records[{index}].{field_prefix}.cause_confirmations items "
+            "must be non-empty strings"
+        )
     root_observer_ranks_value = value.get("root_observer_ranks")
     root_observer_ranks: tuple[str, ...] | None
     if root_observer_ranks_value is None:
@@ -1916,6 +2013,7 @@ def _attempt_failure_facts(
         identity_anchor_reason=_optional_str(value.get("identity_anchor_reason")),
         failure_iteration=numbers["failure_iteration"],
         classifiers=tuple(classifiers_value),
+        cause_confirmations=tuple(confirmations_value),
         affected_entity=affected_entity,
         faulting_rank=_optional_str(value.get("faulting_rank")),
         faulting_node=_optional_str(value.get("faulting_node")),

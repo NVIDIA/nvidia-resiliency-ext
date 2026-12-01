@@ -10,6 +10,7 @@ from typing import Any, Mapping
 
 from ..models import (
     CUDA_OOM_NO_RETRY_CONTEXT_ID,
+    HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID,
     L1_CATEGORY_CONFIRMED_RESTART_CONTEXT_ID,
     PORT_BIND_CONFIRMATION_RETRY_CONTEXT_ID,
     REJECTED_ITERATION_RETRY_THEN_SKIP_CONTEXT_ID,
@@ -37,6 +38,9 @@ GENERAL_ROOT_CEILING_ID = "general_root_ceiling"
 SELECTED_POLICY_LEDGER_ID = "selected_policy_ledger"
 JOB_NO_PROGRESS_GUARD_ID = "job_no_progress_guard"
 JOB_UNKNOWN_PROGRESS_GUARD_ID = "job_unknown_progress_guard"
+
+#: The L0 registry row that proves the kernel killed a task for host memory.
+HOST_OOM_CONFIRMATION_ID = "linux_oom_kill_confirmation"
 
 
 @dataclass(frozen=True)
@@ -399,6 +403,11 @@ def evaluate_policy(policy_input: L4PolicyInput) -> L4PolicyOutcome:
                     if effective_policy is not None
                     and effective_policy.policy_context_id
                     == PORT_BIND_CONFIRMATION_RETRY_CONTEXT_ID
+                    else "not_required"
+                ),
+                "host_oom_confirmation": (
+                    "exact"
+                    if selected_scope == HistoryMatchScope.HOST_OOM_SAME_JOB.value
                     else "not_required"
                 ),
                 "progress": "ledger_specific",
@@ -793,6 +802,32 @@ def _match_policy_context(
             },
         )
 
+    host_oom = configured.host_oom_confirmation_retry
+    if (
+        host_oom.enabled
+        and current_facts is not None
+        and HOST_OOM_CONFIRMATION_ID in current_facts.cause_confirmations
+    ):
+        effective = EffectiveRetryPolicy(
+            source="policy_context",
+            rule=RetryPolicyRule.HOST_OOM_CONFIRMATION_RETRY.value,
+            history_match_scope=HistoryMatchScope.HOST_OOM_SAME_JOB.value,
+            allowed_retries=host_oom.allowed_retries,
+            policy_context_id=HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID,
+        )
+        return _PolicyContextMatch(
+            effective_policy=effective,
+            payload={
+                "policy_context_id": HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID,
+                "matched": True,
+                "current_signature": {
+                    "cause_confirmations": list(current_facts.cause_confirmations),
+                    "fault_outcome": current_facts.fault_outcome,
+                },
+                "retry_policy": effective.to_payload(),
+            },
+        )
+
     # rejected_iteration_retry_then_skip: check signature; if it matches, return
     # match. If any precondition fails, fall through (do NOT return None early,
     # since the L1 category context below is the next thing to try).
@@ -931,6 +966,11 @@ def _selected_policy_ledger(
             effective_policy=effective_policy,
             history=history,
         )
+    if effective_policy.rule == RetryPolicyRule.HOST_OOM_CONFIRMATION_RETRY.value:
+        return _evaluate_host_oom_ledger(
+            effective_policy=effective_policy,
+            history=history,
+        )
     if effective_policy.allowed_retries >= general_retries:
         return None
     assert effective_policy.history_match_scope is not None
@@ -940,6 +980,66 @@ def _selected_policy_ledger(
         scope=HistoryMatchScope(effective_policy.history_match_scope),
         allowed_retries=effective_policy.allowed_retries,
         history=history,
+    )
+
+
+def _evaluate_host_oom_ledger(
+    *,
+    effective_policy: EffectiveRetryPolicy,
+    history: HistorySummary,
+) -> RetryLedgerEvaluation:
+    """Count consecutive prior attempts of this job that were host-OOM killed.
+
+    Keyed on what L0 confirmed, not on what was selected as the cause. Across
+    three cycles of one job the grounded primary was the OOM record, then an
+    NCCL cascade, then a bare traceback; a root-scoped ledger saw a new root
+    each time, counted zero prior attempts, and let the loop run.
+
+    Progress is deliberately not consulted. Host memory exhaustion is
+    deterministic for the same job and configuration - which is what makes it
+    worth stopping - so iterations completed between two attempts do not
+    change what the next one will do. Consulting progress is what kept the
+    budget open: the ledger read ten iterations then twenty as an advance,
+    when both attempts had restarted from the beginning.
+
+    Consecutive, so an unrelated failure between two host OOMs resets the
+    count and the job gets its restart back.
+    """
+
+    scope = HistoryMatchScope.HOST_OOM_SAME_JOB
+    allowed_retries = effective_policy.allowed_retries
+    if allowed_retries == 0:
+        return RetryLedgerEvaluation(
+            ledger_id=SELECTED_POLICY_LEDGER_ID,
+            applicable=True,
+            rule=effective_policy.rule,
+            history_match_scope=scope.value,
+            allowed_retries=0,
+            exhausted=True,
+        )
+    if not history.job_history_available:
+        return _inapplicable_ledger(
+            ledger_id=SELECTED_POLICY_LEDGER_ID,
+            rule=effective_policy.rule,
+            scope=scope,
+            reason="job_history_unavailable",
+            allowed_retries=allowed_retries,
+        )
+
+    matching = 0
+    for comparison in reversed(history.job_comparisons):
+        if HOST_OOM_CONFIRMATION_ID not in comparison.prior_cause_confirmations:
+            break
+        matching += 1
+
+    return RetryLedgerEvaluation(
+        ledger_id=SELECTED_POLICY_LEDGER_ID,
+        applicable=True,
+        rule=effective_policy.rule,
+        history_match_scope=scope.value,
+        allowed_retries=allowed_retries,
+        matching_prior_attempts=matching,
+        exhausted=matching >= allowed_retries,
     )
 
 
@@ -1116,6 +1216,18 @@ def _decision(
             return Decision.STOP.value, DecisionBasis.WORKLOAD_UNRECOVERABLE.value
         if effective_policy.source == "policy_context":
             return Decision.STOP.value, DecisionBasis.POLICY_CONTEXT_NO_RETRY.value
+        return Decision.STOP.value, DecisionBasis.RETRY_BUDGET_EXHAUSTED.value
+    # Host memory exhaustion is deterministic for the same job and
+    # configuration, so iterations completed between two attempts do not
+    # change what the next one will do. Progress is what kept the real restart
+    # loops open: the ledger read ten iterations and then twenty as an
+    # advance, when both attempts had restarted from the beginning. So this
+    # budget closes ahead of the advance check rather than behind it.
+    if (
+        effective_policy is not None
+        and effective_policy.rule == RetryPolicyRule.HOST_OOM_CONFIRMATION_RETRY.value
+        and SELECTED_POLICY_LEDGER_ID in exhausted_by
+    ):
         return Decision.STOP.value, DecisionBasis.RETRY_BUDGET_EXHAUSTED.value
     if observed_advance:
         return Decision.RESTART.value, DecisionBasis.OBSERVED_ADVANCE.value

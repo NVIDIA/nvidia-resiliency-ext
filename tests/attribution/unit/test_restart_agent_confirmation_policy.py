@@ -568,6 +568,10 @@ def test_rejected_iteration_policy_context_is_configurable():
             "enabled": False,
             "allowed_retries": 1,
         },
+        "host_oom_confirmation_retry": {
+            "enabled": True,
+            "allowed_retries": 1,
+        },
     }
 
 

@@ -91,6 +91,7 @@ def build_attempt_failure_facts(
         identity_anchor_reason=identity_anchor_reason,
         failure_iteration=selected.failure_iteration if selected is not None else None,
         classifiers=_classifiers(selected, decision_evidence),
+        cause_confirmations=tuple(decision_evidence.cause_confirmations),
         affected_entity=_affected_entity(primary),
         faulting_rank=selected.rank if selected is not None else None,
         faulting_node=selected.node if selected is not None else None,

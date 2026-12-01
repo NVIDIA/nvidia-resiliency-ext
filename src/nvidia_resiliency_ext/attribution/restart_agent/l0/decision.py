@@ -189,6 +189,14 @@ def build_decision_evidence(bundle: L0Bundle) -> DecisionEvidence:
             "selection_summary": dict(bundle.selection_summary),
             "root_observer_facts": root_observer_coverage,
         },
+        # What the log proves happened, as opposed to what was selected as
+        # the cause. Carried separately because the two can disagree, and a
+        # policy that must not depend on the selection needs the former.
+        cause_confirmations=tuple(
+            confirmation.registry_id
+            for confirmation in bundle.cause_confirmations
+            if confirmation.registry_id
+        ),
         provenance={
             "source": "l0a_deterministic_selection",
             "log_line_count": bundle.line_count,
