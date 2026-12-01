@@ -1,0 +1,537 @@
+# SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Host OOM read from the scheduler's output beside the application log."""
+
+from __future__ import annotations
+
+import datetime
+import os
+
+import pytest
+
+from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
+    AppendedLineStore,
+    InMemoryLineStore,
+    LocalLogSource,
+    LogSnapshot,
+)
+from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
+from nvidia_resiliency_ext.services.attrsvc import host_oom
+from nvidia_resiliency_ext.services.attrsvc import slurm_out as slurm_out_reader
+from nvidia_resiliency_ext.services.attrsvc.sibling_evidence import (
+    SiblingEvidence,
+    SiblingEvidenceSource,
+    SiblingLine,
+    sibling_evidence_log_source_factory,
+)
+
+JOB = "2200100"
+STEP = "2200159.0"
+
+# Shapes taken from real batch output; every node name and id here is invented.
+OOM_KILL_LINE = (
+    " 7: [Sep 15 18:19:12.421225 293017 slurmstepd   0xfffff7ffaf20] error: Detected 153"
+    f" oom_kill events in StepId={STEP}. Some of the step tasks have been OOM Killed."
+)
+SRUN_OOM_LINE = "srun: error: node0001-T09: task 7: Out Of Memory"
+
+
+#: A cycle that ran for ten minutes, so the tests read like real runs rather
+#: than bare epoch arithmetic.
+BASE = datetime.datetime(2026, 9, 15, 18, 12, 35).timestamp()
+CYCLE = 600.0
+
+
+def _iso(at: float) -> str:
+    return datetime.datetime.fromtimestamp(at).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _step_closed(at: float) -> str:
+    return (
+        f" 0: [Sep 15 18:19:12.657969 348890 slurmstepd   0xffffe27cf120] error: *** STEP"
+        f" {STEP} ON node0001-T01 CANCELLED AT {_iso(at)} DUE TO TASK FAILURE ***"
+    )
+
+
+def _wrapper_output(*, oom: bool, at: float, closing_marker: bool = True) -> str:
+    body = [
+        " 0: /usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:64: FutureWarning",
+        " 2:   import pynvml  # type: ignore[import]",
+    ]
+    if oom:
+        body += [OOM_KILL_LINE, SRUN_OOM_LINE]
+    body.append(f"srun: Terminating StepId={STEP}")
+    if closing_marker:
+        body.append(_step_closed(at))
+    return "\n".join(body) + "\n"
+
+
+#: Teardown is all the application log ever holds for one of these cycles.
+APP_LOG_TAIL = (
+    "\n".join(
+        [
+            " 213: [rank213] Reducer buckets rebuilt",
+            " 2365: Exception ignored in atexit callback",
+            " 2365: TypeError: 'NoneType' object is not callable",
+        ]
+    )
+    + "\n"
+)
+
+
+@pytest.fixture
+def experiment(tmp_path):
+    """logs/ beside slurm_out/, the layout the launcher writes."""
+
+    logs = tmp_path / "logs"
+    slurm_out = tmp_path / "slurm_out"
+    logs.mkdir()
+    slurm_out.mkdir()
+    return tmp_path, logs, slurm_out
+
+
+def _cycle_log(logs, cycle: int, *, mtime: float) -> str:
+    path = logs / f"run_{JOB}_date_26-09-15_time_18-12-35_cycle{cycle}.log"
+    path.write_text(APP_LOG_TAIL)
+    os.utime(path, (mtime, mtime))
+    return str(path)
+
+
+def _batch_output(
+    slurm_out,
+    task: int,
+    *,
+    oom: bool,
+    at: float,
+    closing_marker: bool = True,
+    mtime: float | None = None,
+) -> str:
+    """One batch output for one attempt, ending at ``at``."""
+
+    path = slurm_out / f"slurm-{JOB}_{task}.out"
+    path.write_text(_wrapper_output(oom=oom, at=at, closing_marker=closing_marker))
+    stamp = at if mtime is None else mtime
+    os.utime(path, (stamp, stamp))
+    return str(path)
+
+
+# --- the line store -------------------------------------------------------
+
+
+def test_appended_lines_continue_the_source_numbering():
+    store = AppendedLineStore(InMemoryLineStore(["first", "second"]), ["extra"])
+
+    assert store.line_count == 3
+    assert store.base_line_count == 2
+    assert store.appended_line_count == 1
+    assert store.line(2) == "second"
+    assert store.line(3) == "extra"
+    assert store.line(4) is None
+    assert [item.text for item in store.log_lines()] == ["first", "second", "extra"]
+
+
+def test_appended_lines_are_readable_through_a_window_that_spans_the_join():
+    store = AppendedLineStore(InMemoryLineStore(["a", "b", "c"]), ["d", "e"])
+
+    spanning = [(item.line, item.text) for item in store.log_lines(start_line=3, end_line=4)]
+    assert spanning == [(3, "c"), (4, "d")]
+    appended_only = [item.text for item in store.log_lines(start_line=4)]
+    assert appended_only == ["d", "e"]
+    base_only = [item.text for item in store.log_lines(end_line=2)]
+    assert base_only == ["a", "b"]
+
+
+def test_an_empty_append_leaves_the_source_unchanged():
+    store = AppendedLineStore(InMemoryLineStore(["only"]), [])
+
+    assert store.line_count == 1
+    assert [item.text for item in store.log_lines()] == ["only"]
+
+
+# --- attributing a record to a cycle --------------------------------------
+
+
+def test_the_record_lands_on_the_cycle_whose_log_it_borders(experiment):
+    _, logs, slurm_out = experiment
+    # Three cycles ten minutes apart; the OOM belongs to the middle one.
+    _cycle_log(logs, 0, mtime=BASE)
+    middle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    last = _cycle_log(logs, 2, mtime=BASE + 2 * CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    found = host_oom.host_oom_evidence(middle)
+    assert found is not None
+    assert [line.origin for line in found.lines] == [
+        os.path.join("slurm_out", f"slurm-{JOB}_58.out")
+    ] * 2
+
+    assert host_oom.host_oom_evidence(last) is None
+    assert host_oom.host_oom_evidence(_cycle_log(logs, 0, mtime=BASE)) is None
+
+
+def test_a_record_just_after_the_log_stopped_still_belongs_to_that_cycle(experiment):
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _cycle_log(logs, 2, mtime=BASE + 4 * CYCLE)
+    # slurmstepd wrote its record 19 seconds after the log's last line, which
+    # is the ordering observed on real runs.
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE + 19)
+
+    assert host_oom.host_oom_evidence(cycle) is not None
+
+
+def test_a_record_from_an_adjacent_cycle_is_not_borrowed(experiment):
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    second = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE - CYCLE)
+
+    assert host_oom.host_oom_evidence(second) is None
+
+
+def test_another_jobs_batch_output_does_not_vote(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    other = slurm_out / f"slurm-{JOB}0_3.out"
+    other.write_text(_wrapper_output(oom=True, at=BASE + CYCLE - 100))
+    os.utime(other, (BASE + CYCLE - 100,) * 2)
+
+    assert host_oom.host_oom_evidence(str(cycle)) is None
+
+
+def test_a_batch_output_without_an_oom_record_contributes_nothing(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 3, oom=False, at=BASE + CYCLE - 100)
+
+    assert host_oom.host_oom_evidence(cycle) is None
+
+
+def test_a_missing_slurm_out_directory_costs_nothing(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+
+    assert host_oom.host_oom_evidence(cycle) is None
+
+
+def test_a_log_outside_the_allowed_root_is_not_read(experiment):
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    assert host_oom.host_oom_evidence(cycle, allowed_root=str(base)) is not None
+    assert host_oom.host_oom_evidence(cycle, allowed_root="/nonexistent") is None
+
+
+def test_many_killed_tasks_are_capped_and_the_remainder_reported(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    for task in range(40):
+        _batch_output(slurm_out, task, oom=True, at=BASE + CYCLE - 100)
+
+    found = host_oom.host_oom_evidence(cycle)
+    assert found is not None
+    assert len(found.lines) == host_oom._MAX_LINES
+    assert found.omitted == 40 * 2 - host_oom._MAX_LINES
+    assert "40 further matching lines not shown" in found.rendered()[-1]
+
+
+# --- what L0 then sees ----------------------------------------------------
+
+
+def test_the_registry_matches_both_appended_markers():
+    rows = {row.registry_id: row for row in MVP_SIGNATURES}
+    rendered_kill = SiblingLine("slurm_out/x.out", 34, OOM_KILL_LINE.strip()).rendered()
+    rendered_srun = SiblingLine("slurm_out/x.out", 35, SRUN_OOM_LINE).rendered()
+
+    assert rows["linux_oom_kill_confirmation"].pattern.search(rendered_kill)
+    assert rows["host_oom_task_killed"].pattern.search(rendered_srun)
+    # The teardown the log does end with must not match either of them.
+    assert not rows["host_oom_task_killed"].pattern.search(
+        "TypeError: 'NoneType' object is not callable"
+    )
+
+
+def test_the_snapshot_carries_the_evidence_after_the_logs_own_lines(experiment):
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    snapshot = factory(cycle).snapshot()
+
+    own = APP_LOG_TAIL.splitlines()
+    assert list(snapshot.lines)[: len(own)] == own
+    appended = list(snapshot.lines)[len(own) :]
+    assert appended[0].startswith("---")
+    assert any("oom_kill events" in line for line in appended)
+    assert any("Out Of Memory" in line for line in appended)
+    # Provenance travels in the text, because these line numbers are positions
+    # in this view and exist in no file.
+    assert all(f"[slurm_out/slurm-{JOB}_58.out:" in line for line in appended[1:])
+    # The byte size still describes the file on disk.
+    assert snapshot.byte_size == os.path.getsize(cycle)
+
+
+def test_a_probe_that_raises_leaves_the_source_as_it_was(experiment):
+    _, logs, _ = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+
+    def broken(log_path: str):
+        raise RuntimeError("probe is broken")
+
+    source = SiblingEvidenceSource(LocalLogSource(cycle), probes=(broken,))
+    assert list(source.snapshot().lines) == APP_LOG_TAIL.splitlines()
+
+
+def test_no_probes_returns_the_factory_untouched():
+    assert sibling_evidence_log_source_factory(LocalLogSource, ()) is LocalLogSource
+
+
+def test_a_probe_finding_nothing_leaves_the_source_as_it_was(experiment):
+    _, logs, _ = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+
+    source = SiblingEvidenceSource(LocalLogSource(cycle), probes=(lambda path: None,))
+    snapshot = source.snapshot()
+    assert isinstance(snapshot, LogSnapshot)
+    assert list(snapshot.lines) == APP_LOG_TAIL.splitlines()
+
+
+def test_evidence_with_no_lines_renders_nothing():
+    assert SiblingEvidence(heading="h", lines=()).rendered() == ()
+
+
+def test_the_step_marker_is_preferred_over_a_rewritten_mtime(experiment):
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    # A copied or restored directory keeps the marker and loses the mtime.
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100, mtime=BASE + 10 * CYCLE)
+
+    assert host_oom.host_oom_evidence(cycle) is not None
+
+
+def test_without_a_marker_the_mtime_places_the_record(experiment):
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(
+        slurm_out,
+        58,
+        oom=True,
+        at=BASE + CYCLE - 100,
+        closing_marker=False,
+        mtime=BASE + CYCLE - 100,
+    )
+
+    assert host_oom.host_oom_evidence(cycle) is not None
+
+
+def test_an_oversized_batch_output_is_skipped_rather_than_half_read(experiment, monkeypatch):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    monkeypatch.setattr(slurm_out_reader, "MAX_SCAN_BYTES", 1)
+
+    assert host_oom.host_oom_evidence(cycle) is None
+
+
+def test_a_log_name_without_a_job_id_is_left_alone(tmp_path):
+    logs = tmp_path / "logs"
+    (tmp_path / "slurm_out").mkdir()
+    logs.mkdir()
+    path = logs / "run_without_a_job_id.log"
+    path.write_text(APP_LOG_TAIL)
+
+    assert host_oom.host_oom_evidence(str(path)) is None
+
+
+def test_l0_reads_the_appended_lines_as_a_host_oom(experiment):
+    """The point of all of it: L0 ends up holding the OOM, not the teardown."""
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+
+    matched = {evidence.registry_id for evidence in bundle.registry_matches}
+    assert "host_oom_task_killed" in matched
+    confirmed = {evidence.registry_id for evidence in bundle.cause_confirmations}
+    assert "linux_oom_kill_confirmation" in confirmed
+
+    # Reading the log on its own still finds neither, which is the gap.
+    alone = finalize_log_snapshot(LocalLogSource(cycle).snapshot()).bundle
+    assert not any(
+        evidence.registry_id in {"host_oom_task_killed", "linux_oom_kill_confirmation"}
+        for evidence in (*alone.registry_matches, *alone.cause_confirmations)
+    )
+
+
+def test_the_appended_lines_reach_the_model_whole(experiment):
+    """A probe already judged these lines relevant; L0B must not re-select them.
+
+    The lines that decide these cases are often the ones no registry row
+    matches - a tally across an array, an ordering marker - so leaving them
+    to ordinary selection drops exactly the evidence that was worth fetching.
+    """
+
+    import json
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_model_facing_view
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    snapshot = factory(cycle).snapshot()
+    assert snapshot.appended_line_count == 3
+
+    finalized = finalize_log_snapshot(snapshot)
+    appended = finalized.bundle.sibling_evidence
+    assert [item["line"] for item in appended] == [
+        snapshot.line_count - 2,
+        snapshot.line_count - 1,
+        snapshot.line_count,
+    ]
+
+    view = build_l0_model_facing_view(finalized.bundle, finalized.decision_evidence)
+    shown = json.dumps(view.evidence_bundle)
+    for item in appended:
+        assert item["text"][:60] in shown
+
+    # Buried at the end of a quarter-million characters these went unread, so
+    # the narrative the model is told to read first announces them.
+    assert view.failure_narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert list(view.evidence_bundle)[0] == "sibling_evidence"
+
+
+def test_a_log_with_no_probe_evidence_reports_none(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    _, logs, _ = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+
+    snapshot = LocalLogSource(cycle).snapshot()
+    assert snapshot.appended_line_count == 0
+    assert finalize_log_snapshot(snapshot).bundle.sibling_evidence == ()
+
+
+def test_a_record_in_the_next_cycles_grace_period_stays_with_that_cycle(experiment):
+    """Two cycles ending close together must not both claim one record.
+
+    Windows wide enough to catch a record on either side overlap when cycles
+    end seconds apart, and the earlier one wins by being checked first.
+    """
+
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    first = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    # 43 seconds later, the gap measured between two real cycles.
+    second = _cycle_log(logs, 2, mtime=BASE + CYCLE + 43)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE + 40)
+
+    assert host_oom.host_oom_evidence(first) is None
+    found = host_oom.host_oom_evidence(second)
+    assert found is not None
+
+
+def test_a_named_pipe_is_skipped_rather_than_blocked_on(experiment):
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    os.mkfifo(slurm_out / f"slurm-{JOB}_59.out")
+
+    # Reaches the real output instead of blocking on the pipe.
+    found = host_oom.host_oom_evidence(cycle)
+    assert found is not None
+    assert all(f"{JOB}_59" not in line.origin for line in found.lines)
+
+
+def test_the_killed_node_reaches_the_failure_evidence(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+    killed = [e for e in bundle.registry_matches if e.registry_id == "host_oom_task_killed"]
+
+    assert killed, "the srun marker should be matched"
+    assert killed[0].node == "node0001-T09"
+
+
+def test_the_sibling_narrative_event_resolves(experiment):
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.narrative import (
+        build_failure_narrative,
+        narrative_references_resolve,
+    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    finalized = finalize_log_snapshot(factory(cycle).snapshot())
+    narrative = build_failure_narrative(finalized.bundle, finalized.decision_evidence)
+
+    assert narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert narrative_references_resolve(finalized.bundle, narrative)
+
+
+def test_a_replayed_bundle_still_carries_the_appended_lines(experiment, tmp_path):
+    """A written bundle is replayed instead of re-reading the log.
+
+    The encoder wrote these and the reader dropped them, so a replay
+    analysed without the lines the probe had gone and fetched.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.codec import (
+        read_l0_bundle,
+        write_l0_bundle,
+    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+    assert bundle.sibling_evidence
+
+    written = tmp_path / "bundle.json"
+    write_l0_bundle(str(written), bundle)
+    replayed = read_l0_bundle(str(written), expected_log_path=cycle)
+
+    assert replayed.sibling_evidence == bundle.sibling_evidence

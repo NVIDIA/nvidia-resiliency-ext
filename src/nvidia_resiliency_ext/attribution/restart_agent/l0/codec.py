@@ -128,7 +128,21 @@ def _bundle(value: Mapping[str, Any]) -> L0Bundle:
         evidence_coverage=dict(value.get("evidence_coverage") or {}),
         selection_summary=dict(value.get("selection_summary") or {}),
         anomalies=dict(value.get("anomalies") or {}),
+        sibling_evidence=tuple(
+            _sibling_evidence_line(item) for item in value.get("sibling_evidence") or ()
+        ),
     )
+
+
+def _sibling_evidence_line(value: Any) -> dict[str, Any]:
+    """One appended line, restored from a written bundle.
+
+    Written by the encoder and silently dropped by the reader until now, so a
+    replayed bundle analysed without the lines the probe had fetched.
+    """
+
+    payload = _mapping(value, "sibling_evidence")
+    return {"line": int(payload["line"]), "text": str(payload["text"])}
 
 
 def _failure(value: Any) -> FailureEvidence:

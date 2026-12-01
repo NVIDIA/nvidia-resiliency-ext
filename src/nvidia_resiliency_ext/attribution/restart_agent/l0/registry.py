@@ -157,6 +157,38 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # The launcher refusing a node at the rendezvous. A confirmation
+        # rather than a root candidate: the check runs when a node tries to
+        # join, which is after the previous cycle has already ended, so a
+        # refusal is never what ended the cycle it is found beside. Left
+        # selectable it becomes the primary on any cycle whose own log holds
+        # no root candidate - a cycle that trained for an hour and closed on
+        # a peer-connection loss would be attributed to a refusal that had
+        # not happened yet.
+        registry_id="node_health_check_failed",
+        pattern=re.compile(
+            r"UnhealthyNodeException:\s*Node\s+\S+\s+"
+            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+"
+            r"|has invalid or unreadable paths)",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
+    ),
+    SignatureRegistryRow(
+        # slurmstepd's own marker for a step that was stopped rather than one
+        # that ended. Category 1 names it, but nothing matched it, because the
+        # marker says neither "scancel" nor "user" - it says who was told to
+        # stop and when. It is a root candidate because on a cancelled run
+        # nothing else is: the application log holds only whichever thread was
+        # mid-handoff when the ranks went away.
+        registry_id="scheduler_cancellation_marker",
+        pattern=re.compile(
+            r"\*\*\* (?:JOB|STEP) \S+ ON \S+ CANCELLED AT \S+.*\*\*\*",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="user_cancelled",
         pattern=re.compile(r"\bscancel\b|\bcancelled by user\b|\buser .*cancel", re.I),
         role=RegistryRole.ROOT_CANDIDATE.value,
@@ -246,6 +278,16 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
+        # srun's per-task statement that the kernel took a rank. Unlike the
+        # cgroup-level confirmation below, this one names the node, so it can
+        # carry an affected entity. It is a root candidate because on these
+        # runs nothing else is: the killed process writes nothing, and the
+        # only thing the application log holds is the teardown that followed.
+        registry_id="host_oom_task_killed",
+        pattern=re.compile(r"\berror: \S+: task \d+: Out Of Memory\b", re.I),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="linux_oom_kill_confirmation",
         pattern=re.compile(
             r"\bDetected\s+\d+\s+oom_kill events\b"
@@ -321,6 +363,8 @@ _REGISTRY_TRIGGER_TERMS = (
     "walltime",
     "scancel",
     "cancelled by user",
+    "cancelled at",
+    "unhealthynodeexception",
     "no such file",
     "permission denied",
     "invalid ",
@@ -389,6 +433,9 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
         "core dumped",
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
+    "scheduler_cancellation_marker": ("cancelled at",),
+    "node_health_check_failed": ("unhealthynodeexception",),
+    "host_oom_task_killed": ("out of memory",),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",

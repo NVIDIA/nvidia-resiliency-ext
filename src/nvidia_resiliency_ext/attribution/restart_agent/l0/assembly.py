@@ -11,7 +11,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping, Sequence, overload
+from typing import Any, Iterable, Iterator, Mapping, Sequence, overload
 
 from ..identity import (
     build_affected_entity,
@@ -614,6 +614,12 @@ class L0ObservationAccumulator(Sequence[LogLine]):
         self._reduction_text_cache: OrderedDict[int, str] = OrderedDict()
         self._reduction_text_view: _ReductionTextView | None = None
 
+    @property
+    def appended_line_count(self) -> int:
+        """Trailing observations a probe added, which did not come from the log."""
+
+        return int(getattr(self._line_store, "appended_line_count", 0) or 0)
+
     def __len__(self) -> int:
         return self._line_store.line_count
 
@@ -894,15 +900,34 @@ def build_l0_bundle_from_observations(
     try:
         detected = _detect_evidence(observations)
         contextual = _contextualize_evidence(observations, detected)
-        return _assemble_bundle(
+        bundle = _assemble_bundle(
             str(log_path),
             byte_size,
             observations,
             detected,
             contextual,
         )
+        return replace(bundle, sibling_evidence=_sibling_evidence(observations))
     finally:
         observations._end_reduction()
+
+
+def _sibling_evidence(
+    observations: L0ObservationAccumulator,
+) -> tuple[Mapping[str, Any], ...]:
+    """The trailing lines a probe appended, in the order it returned them."""
+
+    appended = observations.appended_line_count
+    if not appended:
+        return ()
+    total = len(observations)
+    first = max(1, total - appended + 1)
+    texts = observations.text_map(range(first, total + 1))
+    return tuple(
+        {"line": line_no, "text": texts[line_no]}
+        for line_no in range(first, total + 1)
+        if line_no in texts
+    )
 
 
 def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:

@@ -1107,6 +1107,13 @@ class L0Bundle:
     evidence_coverage: Mapping[str, str] = field(default_factory=dict)
     selection_summary: Mapping[str, Any] = field(default_factory=dict)
     anomalies: Mapping[str, Any] = field(default_factory=dict)
+    #: Lines a probe read from beside the log and appended to the source view.
+    #: Kept whole rather than left to ordinary selection: a probe returns the
+    #: lines it already judged decision-relevant, and the ones that matter
+    #: most here are the ones no registry row matches - a tally across the
+    #: array, an ordering marker - so selecting over them drops exactly the
+    #: evidence that was worth fetching.
+    sibling_evidence: Sequence[Mapping[str, Any]] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
