@@ -14,11 +14,19 @@ The exception is in the batch output beside the log::
     UnhealthyNodeException: Node node0001-T16.cm.cluster_2200100_0 is unhealthy.
     srun: error: node0001-T16: task 13: Exited with exit code 1
 
-A refusal is placed in the cycle whose batch output closed nearest to it,
-the same way the other probes place what they read. That holds here because
-a refused node aborts its task at once: the exit, the task failure and the
-step coming down follow within seconds, so the output that carries the
-refusal is the output that ended.
+The check runs when a node tries to *join* a rendezvous, which is after the
+previous cycle has already ended. So a refusal is never what ended the cycle
+it is found beside - it is what stopped the restart from starting. On the run
+this was built from, the launcher recorded the failure at 01:22:44, opened
+the next round a millisecond later, and the node was refused at 01:23:35:
+fifty-one seconds after the cycle was already over, and on a different node
+from the one the failure was detected on.
+
+That is reported rather than hidden, because a node that fails its check
+moments after a cycle died is a lead worth having. But it is reported as what
+it is, with the time it happened, so a cycle that ran and then failed is not
+attributed to it. Category 2 carries the rule: the refusal is the cause only
+when the cycle never got started.
 
 Not every one of these is a node fault, and the one that is not is the most
 common by a wide margin. "Received signal N during rendezvous" is the
@@ -31,6 +39,7 @@ checks that found something wrong with the node are reported.
 
 from __future__ import annotations
 
+import datetime
 import logging
 import re
 
@@ -102,6 +111,7 @@ def node_health_evidence(
     lines: list[SiblingLine] = []
     rejected = 0
     omitted = 0
+    when: float | None = None
     for output in read_batch_outputs(log_path, job_id, allowed_root=allowed_root):
         marked, faults = _marked_lines(output.text)
         if not faults:
@@ -109,6 +119,8 @@ def node_health_evidence(
         if not claim.claims(output.closed_at):
             continue
         rejected += faults
+        if when is None or (output.closed_at or 0) < when:
+            when = output.closed_at
         for number, text in marked:
             if len(lines) >= _MAX_LINES:
                 omitted += 1
@@ -117,14 +129,22 @@ def node_health_evidence(
 
     if not lines:
         return None
+    stamp = (
+        datetime.datetime.fromtimestamp(when).isoformat(timespec="seconds")
+        if when is not None
+        else "an unrecorded time"
+    )
     lines.append(
         SiblingLine(
             origin="slurm_out",
             origin_line=None,
             text=(
-                f"the launcher's health check refused a node {rejected} time(s) in this"
-                " cycle; a refused node does not join the rendezvous, so the ranks that"
-                " did start lose their peers"
+                f"the launcher's health check refused a node {rejected} time(s) at"
+                f" {stamp}, while joining the rendezvous that follows this cycle. The"
+                " check runs after a cycle has ended, so this is what stopped the"
+                " restart, not what ended this cycle. If this cycle completed training"
+                " iterations before it failed, the cause of that failure is elsewhere"
+                " and this is a later observation that the node was faulty."
             ),
         )
     )

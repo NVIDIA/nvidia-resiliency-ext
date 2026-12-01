@@ -203,3 +203,32 @@ def test_category_2_describes_the_refusal_and_what_it_is_not():
     assert "UnhealthyNodeException" in description
     assert "Received signal N during rendezvous" in description
     assert "read like cat 41 and are not" in description
+
+
+def test_the_tally_carries_the_time_and_says_what_a_refusal_is_not(experiment):
+    """The check runs at the rendezvous after a cycle, never during it.
+
+    On the run this was built from the launcher recorded the failure at
+    01:22:44 and the node was refused at 01:23:35 - fifty-one seconds after
+    the cycle was already over, on a different node. Reporting the refusal
+    without that ordering is how it gets read as the cause.
+    """
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 18, at=BASE + CYCLE - 30, reason=NODE_FAULTS[0])
+
+    tally = node_health.node_health_evidence(cycle).lines[-1].text
+
+    assert "while joining the rendezvous that follows this cycle" in tally
+    assert "not what ended this cycle" in tally
+    assert "the cause of that failure is elsewhere" in tally
+    # The time is there so the ordering can be checked rather than assumed.
+    assert datetime.datetime.fromtimestamp(BASE + CYCLE - 30).isoformat(timespec="seconds") in tally
+
+
+def test_category_2_claims_a_refusal_only_for_a_cycle_that_never_started():
+    description = category_by_id(2).description
+
+    assert "only when the cycle being analysed never got started" in description
+    assert "what blocked the restart, not what ended the cycle" in description
