@@ -344,3 +344,32 @@ def test_a_stop_in_the_same_second_as_the_next_cycles_warning_is_not_ours(experi
 
     tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
     assert "recorded 0 rank-monitor stops" in tally
+
+
+def test_the_appended_evidence_is_a_named_root_candidate(experiment):
+    """L0 must recognise this evidence, not read it as unnamed text.
+
+    The three other probes each landed a registry row; this one did not, so a
+    cycle whose own log holds nothing but downstream peer-loss was reported
+    with no identified primary at all, beside a category L1 was confident
+    about. The row is a root candidate for the same reason the scheduler's
+    cancellation marker is: when something outside the ranks stops them, the
+    application log holds only the teardown that followed.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)] + [_kill(rank) for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+    tally = nvrx_launcher.section_timeout_evidence(_cycle_log(logs, 3)).lines[-1].text
+
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "nvrx_section_timeout_kill")
+    assert row.role == RegistryRole.ROOT_CANDIDATE.value
+    assert row.pattern.search(tally), "the tally the probe appends must match its own row"
+    assert row.pattern.search("Rank monitor sent SIGCONT then SIGKILL to the rank")
+    assert not row.pattern.search("[node-a:0] iteration 170580/200000 | loss 1.2")
