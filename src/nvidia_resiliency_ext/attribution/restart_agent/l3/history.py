@@ -466,6 +466,7 @@ def _compare_job_progress(
         relation=relation,
         prior_attempt_progress=prior_record.progress.to_payload(),
         prior_fault_outcome=prior_record.deterministic.fault_outcome,
+        prior_cause_confirmations=prior_record.deterministic.cause_confirmations,
     )
 
 
