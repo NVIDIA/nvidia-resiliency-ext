@@ -102,7 +102,7 @@ def test_both_counts_are_reported(experiment):
     assert found is not None
     tally = found.lines[-1].text
     assert "64 ranks reported the section over its timeout in cycle 3" in tally
-    assert "recorded 64 SIGKILLs" in tally
+    assert "recorded 64 rank-monitor stops (SIGKILL)" in tally
     assert any("has been open for" in line.text for line in found.lines)
     assert any("SIGCONT then SIGKILL" in line.text for line in found.lines)
 
@@ -116,7 +116,7 @@ def test_ranks_that_were_slow_and_recovered_are_not_reported_as_a_kill(experimen
 
     found = nvrx_launcher.section_timeout_evidence(cycle)
     assert found is not None
-    assert "recorded 0 SIGKILLs" in found.lines[-1].text
+    assert "recorded 0 rank-monitor stops" in found.lines[-1].text
     assert not any("SIGCONT" in line.text for line in found.lines)
 
 
@@ -260,9 +260,65 @@ def test_kills_from_an_earlier_cycle_are_not_counted(experiment):
     found = nvrx_launcher.section_timeout_evidence(cycle)
     tally = found.lines[-1].text
 
-    assert "recorded 64 SIGKILLs" in tally, "the 500 stale kills must not be counted"
-    assert "the window this cycle's warnings span" in tally
+    assert (
+        "recorded 64 rank-monitor stops (SIGKILL)" in tally
+    ), "the 500 stale kills must not be counted"
+    assert "the span of this cycle's warnings" in tally
     # Every kill shown is from this cycle's window, not the earlier one.
     for line in found.lines:
         if "SIGCONT then SIGKILL" in line.text:
             assert "12:10:" not in line.text
+
+
+def test_a_configured_signal_other_than_sigkill_is_recognised(experiment):
+    """rank_termination_signal defaults to SIGKILL but others are supported.
+
+    Matching SIGKILL alone reports no action on a deployment that configured
+    something else, and category 43 requires that action marker.
+    """
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)]
+    body += [_kill(rank).replace("SIGKILL", "SIGUSR1") for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+
+    found = nvrx_launcher.section_timeout_evidence(cycle)
+    assert found is not None
+    assert "recorded 64 rank-monitor stops (SIGUSR1)" in found.lines[-1].text
+
+
+def test_a_stop_delayed_past_five_minutes_is_still_counted(experiment):
+    """The monitor captures a timeout dump before it stops the worker.
+
+    A flat five-minute cutoff would call a slow capture no stop at all.
+    """
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)]
+    # ten minutes after the warnings, still this cycle's timeout
+    body += [_kill(rank).replace("16:07:", "16:17:") for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+
+    assert "recorded 64 rank-monitor stops" in (
+        nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
+    )
+
+
+def test_a_later_cycles_timeout_closes_this_cycles_window(experiment):
+    """A long trailing window must not reach into the next timeout."""
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)]
+    # cycle 4 starts complaining, then its own kills follow
+    body += [_warning(4, rank).replace("16:07:", "16:12:") for rank in range(64)]
+    body += [_kill(rank).replace("16:07:", "16:14:") for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+
+    tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
+    assert "recorded 0 rank-monitor stops" in tally, "cycle 4's kills are not cycle 3's"

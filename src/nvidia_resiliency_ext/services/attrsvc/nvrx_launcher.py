@@ -43,7 +43,13 @@ _SECTION_TIMEOUT_TEMPLATE = (
     r"(?P<open_for>[\d.]+) seconds\. Timeout is (?P<timeout>[\d.]+) seconds"
 )
 
-_KILLED_RE = re.compile(r"Rank monitor sent SIGCONT then SIGKILL to the rank", re.IGNORECASE)
+#: The monitor names whichever signal it was configured to send -
+#: ``rank_termination_signal`` defaults to SIGKILL but SIGUSR1 and others are
+#: supported, so matching SIGKILL alone reports no action on a deployment
+#: that configured something else.
+_KILLED_RE = re.compile(
+    r"Rank monitor sent SIGCONT then (?P<signal>SIG\w+) to the rank", re.IGNORECASE
+)
 
 #: The launcher's own line prefix, which names the host and the rank that
 #: wrote the line: ``[node0001-T15] [workload:13(1) infra:925(0)]``. Without
@@ -54,12 +60,17 @@ _REPORTER_RE = re.compile(r"\[(?P<node>[^\]\s]+)\]\s*\[workload:(?P<rank>\d+)")
 #: The launcher's own timestamp, ``2026-11-24 13:20:55,132``.
 _WHEN_RE = re.compile(r"^(?P<when>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+")
 
-#: The kill lines carry no cycle, so they are bounded by the window the
-#: cycle's own warnings span, widened by this much. Without it the first
-#: kills in the file are reported, and on a job that timed out more than
-#: once those are from an earlier cycle: on one run the warnings were at
-#: 13:20 and the kills shown were from 12:10.
-_KILL_WINDOW_MARGIN_SECONDS = 300.0
+#: A kill belongs after the warnings that caused it, never meaningfully
+#: before, so the window opens only slightly early and closes late. It has to
+#: close late because the monitor captures a timeout dump before it stops the
+#: worker, and that capture is configurable.
+_KILL_WINDOW_LEAD_SECONDS = 60.0
+_KILL_WINDOW_TRAIL_SECONDS = 1800.0
+
+#: Any cycle's section warning, used to find where the next cycle's timeout
+#: begins. That bounds this cycle's kills without a flat cutoff: a kill after
+#: the next cycle started complaining is the next cycle's.
+_ANY_SECTION_RE = re.compile(r"\[Cycle (?P<cycle>\d+)\] Section '[^']+' has been open for")
 
 #: A single warning is one rank briefly over its limit. The monitor firing
 #: shows up as thousands of ranks reporting at once, so a handful is
@@ -98,12 +109,14 @@ def _kill_scope(window: tuple[float, float] | None) -> str:
         return "(not cycle-tagged, and this cycle's warnings carry no usable time)"
     first, last = window
     return (
-        "within "
+        "between "
         + datetime.datetime.fromtimestamp(first).isoformat(timespec="seconds")
-        + " to "
+        + " and "
         + datetime.datetime.fromtimestamp(last).isoformat(timespec="seconds")
-        + ", the window this cycle's warnings span (the kill lines carry no cycle"
-        " of their own, so they are placed by time)"
+        + ", which is the span of this cycle's warnings opened a minute early and"
+        " closed either half an hour later or when a later cycle began complaining,"
+        " whichever came first (the kill lines carry no cycle of their own, so they"
+        " are placed by time and a neighbouring cycle could contribute)"
     )
 
 
@@ -119,14 +132,25 @@ def _when(line: str) -> float | None:
         return None
 
 
-def _warning_window(
+def _kill_window(
     directory: str,
     names: Sequence[str],
-    pattern: re.Pattern[str],
+    cycle_id: int,
 ) -> tuple[float, float] | None:
-    """When this cycle's section warnings start and stop."""
+    """When a kill caused by this cycle's timeout could have happened.
 
-    first = last = None
+    The warnings carry a cycle and the kill lines do not, so the warnings are
+    the only thing that can place a kill. The window opens just before the
+    first warning, because a kill does not meaningfully precede the complaint
+    that caused it, and closes well after the last, because the monitor
+    captures a timeout dump before it stops the worker.
+
+    It also closes no later than the moment a *later* cycle starts complaining.
+    Without that, a long trailing window on a job that times out repeatedly
+    reaches into the next timeout and counts its kills as this one's.
+    """
+
+    first = last = next_cycle = None
     for name in names:
         path = os.path.join(directory, name)
         try:
@@ -134,16 +158,25 @@ def _warning_window(
                 continue
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 for line in handle:
-                    if not pattern.search(line):
+                    match = _ANY_SECTION_RE.search(line)
+                    if match is None:
                         continue
                     when = _when(line.strip())
                     if when is None:
                         continue
-                    first = when if first is None else min(first, when)
-                    last = when if last is None else max(last, when)
+                    if int(match.group("cycle")) == cycle_id:
+                        first = when if first is None else min(first, when)
+                        last = when if last is None else max(last, when)
+                    elif int(match.group("cycle")) > cycle_id:
+                        next_cycle = when if next_cycle is None else min(next_cycle, when)
         except OSError:
             continue
-    return None if first is None else (first, last or first)
+    if first is None:
+        return None
+    end = (last or first) + _KILL_WINDOW_TRAIL_SECONDS
+    if next_cycle is not None and next_cycle > (last or first):
+        end = min(end, next_cycle)
+    return first - _KILL_WINDOW_LEAD_SECONDS, end
 
 
 def _within(window: tuple[float, float] | None, when: float | None) -> bool:
@@ -156,7 +189,7 @@ def _within(window: tuple[float, float] | None, when: float | None) -> bool:
     if when is None:
         return False
     first, last = window
-    return first - _KILL_WINDOW_MARGIN_SECONDS <= when <= last + _KILL_WINDOW_MARGIN_SECONDS
+    return first <= when <= last
 
 
 def _reporter(line: str) -> str | None:
@@ -205,11 +238,12 @@ def section_timeout_evidence(
     ]
     # First pass: when did this cycle's warnings happen? The kill lines are
     # not cycle-tagged, so that window is the only thing that can place them.
-    window = _warning_window(directory, readable, pattern)
+    window = _kill_window(directory, readable, cycle_id)
 
     examples: list[SiblingLine] = []
     kill_examples: list[SiblingLine] = []
     reporters: set[str] = set()
+    seen_signals: set[str] = set()
     warnings = 0
     killed = 0
     for name in names:
@@ -239,6 +273,9 @@ def section_timeout_evidence(
                         if not _within(window, _when(stripped)):
                             continue
                         killed += 1
+                        found = _KILLED_RE.search(stripped)
+                        if found is not None:
+                            seen_signals.add(found.group("signal").upper())
                         if len(kill_examples) < _MAX_EXAMPLES:
                             kill_examples.append(
                                 SiblingLine(
@@ -253,6 +290,7 @@ def section_timeout_evidence(
     if len(reporters) < _MIN_RANKS_REPORTING:
         return None
 
+    signals = ", ".join(sorted(seen_signals))
     lines = [*examples, *kill_examples]
     lines.append(
         SiblingLine(
@@ -262,7 +300,8 @@ def section_timeout_evidence(
                 f"{len(reporters)} ranks reported the section over its timeout in"
                 f" cycle {cycle_id} ({warnings} lines, since a rank writes one per"
                 f" expired section and again on every check), and the rank monitor"
-                f" recorded {killed} SIGKILLs {_kill_scope(window)}"
+                f" recorded {killed} rank-monitor stops ({signals or 'none seen'})"
+                f" {_kill_scope(window)}"
             ),
         )
     )
