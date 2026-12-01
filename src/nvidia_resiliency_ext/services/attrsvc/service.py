@@ -39,7 +39,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
     LogSource,
 )
 
-from . import host_oom, nvrx_launcher, scheduler_cancellation
+from . import host_oom, node_health, nvrx_launcher, scheduler_cancellation
 from .config import PRINT_PREVIEW_MAX_BYTES, Settings
 from .restart_agent_backend import (
     LogConvergencePolicy,
@@ -129,15 +129,12 @@ def _sibling_evidence_factory(
     """The log-source factory, widened to include evidence beside the log.
 
     Returns ``None`` - meaning the ordinary factory - unless the setting is on.
-    Progressive analysis precomputes L0 from the log alone as the cycle runs,
-    and never reaches this factory, so the two are reported as exclusive
-    rather than left to look enabled while doing nothing.
+    A caller that gets a factory back has to stop handing the analysis a
+    finalized L0A: that path never opens a source, so it would read the log
+    alone while reporting this as enabled.
     """
 
     if not cfg.SIBLING_EVIDENCE_ENABLED:
-        return None
-    if cfg.RESTART_AGENT_PROGRESSIVE_ENABLED and cfg.PROGRESSIVE_ANALYSIS != "off":
-        logger.warning("SIBLING_EVIDENCE_ENABLED has no effect while progressive analysis is on")
         return None
     allowed_root = cfg.ALLOWED_ROOT
 
@@ -150,10 +147,16 @@ def _sibling_evidence_factory(
     def section_timeout_probe(log_path: str) -> host_oom.SiblingEvidence | None:
         return nvrx_launcher.probe(log_path, allowed_root=allowed_root)
 
-    logger.info("Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout)")
+    def node_health_probe(log_path: str) -> host_oom.SiblingEvidence | None:
+        return node_health.probe(log_path, allowed_root=allowed_root)
+
+    logger.info(
+        "Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout,"
+        " node health)"
+    )
     return sibling_evidence_log_source_factory(
         build_log_source_factory(restart_config),
-        (host_oom_probe, cancellation_probe, section_timeout_probe),
+        (host_oom_probe, cancellation_probe, section_timeout_probe, node_health_probe),
     )
 
 
@@ -193,12 +196,14 @@ class AttributionHttpAdapter:
             "set" if os.environ.get("SLACK_BOT_TOKEN") else "unset",
             os.environ.get("NVRX_ATTRSVC_SLACK_NOTIFY_ACTIONS"),
         )
+        sibling_factory = _sibling_evidence_factory(cfg, restart_config)
         self._backend: AttributionServiceBackend = RestartAgentServiceBackend(
             allowed_root=cfg.ALLOWED_ROOT,
             runtime=build_restart_agent_runtime(
                 restart_config,
-                log_source_factory=_sibling_evidence_factory(cfg, restart_config),
+                log_source_factory=sibling_factory,
             ),
+            reads_beyond_log=sibling_factory is not None,
             config=restart_config,
             slack_notifier=slack_notifier,
             cache_file=cfg.CACHE_FILE,

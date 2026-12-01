@@ -248,6 +248,7 @@ class RestartAgentServiceBackend:
         accumulator_factory: Callable[[str], ProgressiveL0Accumulator] = (ProgressiveL0Accumulator),
         slack_notifier: SlackNotifier | None = None,
         cache_file: str = "",
+        reads_beyond_log: bool = False,
     ) -> None:
         self._cache_file = (cache_file or "").strip()
         self._allowed_root = os.path.realpath(allowed_root)
@@ -257,6 +258,7 @@ class RestartAgentServiceBackend:
         self._convergence = convergence
         self._progressive = progressive
         self._accumulator_factory = accumulator_factory
+        self._reads_beyond_log = reads_beyond_log
         # Always present; reports itself disabled when Slack is not configured.
         self._slack_notifier = SlackNotifier() if slack_notifier is None else slack_notifier
         self._max_completed_results = progressive.max_completed_results
@@ -834,7 +836,14 @@ class RestartAgentServiceBackend:
     def _start_terminal(self, entry: _AttemptExecution) -> None:
         if entry.status in {_STATUS_ANALYZING, _STATUS_COMPLETED}:
             return
-        self._ensure_accumulator(entry, allow_eviction=False)
+        # An accumulator here means the analysis is handed a finalized L0A and
+        # never opens a log source, which silently discards a source factory
+        # that was installed to read more than the log - the evidence written
+        # beside it. Correctness of what is read outranks reusing the bytes
+        # already accumulated, so the widened source wins and the pipeline
+        # reads the log itself.
+        if not self._reads_beyond_log:
+            self._ensure_accumulator(entry, allow_eviction=False)
         entry.status = _STATUS_ANALYZING
         entry.progressive_phase = "finalizing"
         entry.terminal_at = time.monotonic()

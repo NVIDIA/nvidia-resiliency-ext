@@ -157,6 +157,24 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # The launcher refusing a node at the rendezvous. A confirmation
+        # rather than a root candidate: the check runs when a node tries to
+        # join, which is after the previous cycle has already ended, so a
+        # refusal is never what ended the cycle it is found beside. Left
+        # selectable it becomes the primary on any cycle whose own log holds
+        # no root candidate - a cycle that trained for an hour and closed on
+        # a peer-connection loss would be attributed to a refusal that had
+        # not happened yet.
+        registry_id="node_health_check_failed",
+        pattern=re.compile(
+            r"UnhealthyNodeException:\s*Node\s+\S+\s+"
+            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+"
+            r"|has invalid or unreadable paths)",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
+    ),
+    SignatureRegistryRow(
         # slurmstepd's own marker for a step that was stopped rather than one
         # that ended. Category 1 names it, but nothing matched it, because the
         # marker says neither "scancel" nor "user" - it says who was told to
@@ -346,6 +364,7 @@ _REGISTRY_TRIGGER_TERMS = (
     "scancel",
     "cancelled by user",
     "cancelled at",
+    "unhealthynodeexception",
     "no such file",
     "permission denied",
     "invalid ",
@@ -415,6 +434,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
     "scheduler_cancellation_marker": ("cancelled at",),
+    "node_health_check_failed": ("unhealthynodeexception",),
     "host_oom_task_killed": ("out of memory",),
     "linux_oom_kill_confirmation": (
         "oom_kill",
