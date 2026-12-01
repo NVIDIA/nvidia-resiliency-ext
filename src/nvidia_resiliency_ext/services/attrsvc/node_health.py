@@ -54,7 +54,10 @@ _UNHEALTHY_RE = re.compile(r"UnhealthyNodeException:\s*(?P<reason>.+?)\s*$")
 #: The checks that found a fault. Everything else raising the same exception
 #: is a process being stopped or a scheduler decision, not a bad node.
 _NODE_FAULT_RE = re.compile(
-    r"\bNode\s+\S+\s+(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+)",
+    r"\bNode\s+\S+\s+(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+"
+    # The storage check words its own failure differently, and a node whose
+    # configured paths are unreadable is as unusable as one with a bad GPU.
+    r"|has invalid or unreadable paths)",
     re.IGNORECASE,
 )
 

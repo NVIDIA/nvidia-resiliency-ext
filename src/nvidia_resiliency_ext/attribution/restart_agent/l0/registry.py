@@ -157,17 +157,22 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
-        # The launcher refusing a node at the rendezvous. A root candidate
-        # because on these runs nothing else is: a node that never joins
-        # writes no failure, and the application log holds only the ranks
-        # that did start losing their peers.
+        # The launcher refusing a node at the rendezvous. A confirmation
+        # rather than a root candidate: the check runs when a node tries to
+        # join, which is after the previous cycle has already ended, so a
+        # refusal is never what ended the cycle it is found beside. Left
+        # selectable it becomes the primary on any cycle whose own log holds
+        # no root candidate - a cycle that trained for an hour and closed on
+        # a peer-connection loss would be attributed to a refusal that had
+        # not happened yet.
         registry_id="node_health_check_failed",
         pattern=re.compile(
             r"UnhealthyNodeException:\s*Node\s+\S+\s+"
-            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+)",
+            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+"
+            r"|has invalid or unreadable paths)",
             re.I,
         ),
-        role=RegistryRole.ROOT_CANDIDATE.value,
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
         # slurmstepd's own marker for a step that was stopped rather than one

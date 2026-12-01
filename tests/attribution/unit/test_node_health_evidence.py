@@ -36,11 +36,15 @@ APP_LOG = (
     + "\n"
 )
 
-#: Every shape the exception really takes. Only the first three are faults.
+#: The storage check words its failure differently from the rest.
+STORAGE_FAULT = f"Node node0001-T16.cm.cluster_{JOB}_0 has invalid or unreadable paths."
+
+#: Every shape the exception really takes. Only these are node faults.
 NODE_FAULTS = (
     f"Node node0001-T16.cm.cluster_{JOB}_0 is unhealthy.",
     f"Node node0001-T16.cm.cluster_{JOB}_0 has an unhealthy GPU.",
     f"Node node0001-T16.cm.cluster_{JOB}_0 has unhealthy NIC link(s).",
+    STORAGE_FAULT,
 )
 NOT_FAULTS = (
     "Received signal 15 during rendezvous",
@@ -183,9 +187,9 @@ def test_l0_reads_the_appended_refusal(experiment):
     )
     bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
 
-    assert "node_health_check_failed" in {e.registry_id for e in bundle.registry_matches}
+    assert "node_health_check_failed" in {e.registry_id for e in bundle.cause_confirmations}
     alone = finalize_log_snapshot(LocalLogSource(cycle).snapshot()).bundle
-    assert "node_health_check_failed" not in {e.registry_id for e in alone.registry_matches}
+    assert "node_health_check_failed" not in {e.registry_id for e in alone.cause_confirmations}
 
 
 def test_the_registry_row_separates_a_fault_from_a_signal():
@@ -232,3 +236,53 @@ def test_category_2_claims_a_refusal_only_for_a_cycle_that_never_started():
 
     assert "only when the cycle being analysed never got started" in description
     assert "what blocked the restart, not what ended the cycle" in description
+
+
+def test_a_refusal_never_becomes_the_cause_of_a_cycle_that_ran(experiment):
+    """The decisive test: not the appended text, but what L0 selects.
+
+    A cycle that trained and closed on a peer-connection loss has no root
+    candidate of its own. While the refusal was one, it won by default - and
+    it had not happened yet when that cycle ended.
+    """
+
+    base, logs, slurm_out = experiment
+    path = logs / f"run_{JOB}_date_26-11-21_time_18-25-40_cycle1.log"
+    path.write_text(
+        "\n".join(
+            [
+                "[2026-11-22 01:10:00] iteration    56800/ 601014 | loss 1.7",
+                "[2026-11-22 01:21:54] iteration    56840/ 601014 | loss 1.7",
+                " 51: [rank51] NCCL WARN socketProgress: Connection closed by remote peer",
+                " 44: [rank44] Connection reset by peer",
+            ]
+        )
+        + "\n"
+    )
+    os.utime(path, (BASE + CYCLE,) * 2)
+    cycle = str(path)
+    _cycle_log(logs, 0, mtime=BASE)
+    _batch_output(slurm_out, 18, at=BASE + CYCLE - 30, reason=NODE_FAULTS[0])
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda p: node_health.probe(p, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+
+    primary = bundle.deterministic_primary_candidate
+    assert getattr(primary, "registry_id", None) != "node_health_check_failed"
+    # Still reported, so the model can weigh it.
+    assert "node_health_check_failed" in {e.registry_id for e in bundle.cause_confirmations}
+
+
+def test_a_storage_path_refusal_is_reported(experiment):
+    """StoragePathHealthCheck words its failure differently and was dropped."""
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 18, at=BASE + CYCLE - 30, reason=STORAGE_FAULT)
+
+    found = node_health.node_health_evidence(cycle)
+    assert found is not None
+    assert any("invalid or unreadable paths" in line.text for line in found.lines)
