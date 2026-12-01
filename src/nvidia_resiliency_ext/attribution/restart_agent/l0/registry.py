@@ -175,6 +175,25 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
+        # The rank monitor's own record of ending a cycle: ranks reported a
+        # named section past its timeout and the monitor then signalled them.
+        # It is a root candidate for the same reason the scheduler's
+        # cancellation marker is - when something outside the ranks stops
+        # them, the application log holds only the teardown that followed.
+        # Without this row the evidence appended beside the log reads as
+        # unnamed text, so a cycle whose own log holds nothing but TCPStore
+        # peer-loss is reported as having no identified primary at all,
+        # beside a category the model is confident about.
+        registry_id="nvrx_section_timeout_kill",
+        pattern=re.compile(
+            r"ranks reported the section over its timeout"
+            r"|rank monitor sent SIGCONT then SIG\w+ to the rank"
+            r"|rank-monitor stops",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         # slurmstepd's own marker for a step that was stopped rather than one
         # that ended. Category 1 names it, but nothing matched it, because the
         # marker says neither "scancel" nor "user" - it says who was told to
@@ -342,6 +361,9 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
 )
 
 _REGISTRY_TRIGGER_TERMS = (
+    "over its timeout",
+    "rank monitor",
+    "rank-monitor",
     "error",
     "exception",
     "nccl",
@@ -436,6 +458,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "scheduler_cancellation_marker": ("cancelled at",),
     "node_health_check_failed": ("unhealthynodeexception",),
     "host_oom_task_killed": ("out of memory",),
+    "nvrx_section_timeout_kill": ("over its timeout", "rank monitor", "rank-monitor"),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",
