@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-
 import pytest
 
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import LocalLogSource
@@ -30,16 +29,26 @@ APP_LOG = (
 )
 
 
+def _prefix(rank: int, level: str) -> str:
+    """The launcher's own line prefix, which names the host and the rank."""
+
+    node = f"node{rank // 8:04d}-T{rank % 8:02d}"
+    return (
+        f"2026-11-22 16:07:{rank % 60:02d},440 [{level}] [{node}]"
+        f" [workload:{rank}(0) infra:{900 + rank}(0)] rank_monitor_server.py:639"
+    )
+
+
 def _warning(cycle: int, rank: int) -> str:
     return (
-        f"[2026-11-22 16:07:{rank % 60:02d}] [Cycle {cycle}] Section 'step' has been open"
-        f" for 121.30 seconds. Timeout is 120.00 seconds (rank {rank})"
+        f"{_prefix(rank, 'WARNING')} [Cycle {cycle}] Section 'step' has been open"
+        " for 121.30 seconds. Timeout is 120.00 seconds."
     )
 
 
 def _kill(rank: int) -> str:
     return (
-        f"[2026-11-22 16:07:{rank % 60:02d}] Rank monitor sent SIGCONT then SIGKILL to"
+        f"{_prefix(rank, 'INFO')} Rank monitor sent SIGCONT then SIGKILL to"
         f" the rank (PID={10000 + rank})"
     )
 
@@ -57,12 +66,24 @@ def _cycle_log(logs, cycle: int) -> str:
     return str(path)
 
 
-def _launcher_log(nvrx, *, warnings: dict[int, int], kills: int, name: str | None = None) -> str:
-    """``warnings`` maps a cycle to how many ranks reported it."""
+def _launcher_log(
+    nvrx,
+    *,
+    warnings: dict[int, int],
+    kills: int,
+    name: str | None = None,
+    repeats: int = 1,
+) -> str:
+    """``warnings`` maps a cycle to how many distinct ranks reported it.
+
+    ``repeats`` writes each rank's warning more than once, the way a rank
+    with several expired sections, or checked several times, really does.
+    """
 
     body = []
     for cycle, count in warnings.items():
-        body += [_warning(cycle, rank) for rank in range(count)]
+        for _ in range(repeats):
+            body += [_warning(cycle, rank) for rank in range(count)]
     body += [_kill(rank) for rank in range(kills)]
     path = nvrx / (name or f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log")
     path.write_text("\n".join(body) + "\n")
@@ -196,3 +217,26 @@ def test_the_category_requires_both_markers():
     assert category is not None
     assert category.decision == "RESTART"
     assert "Require both" in category.description
+
+
+def test_one_rank_writing_many_warnings_does_not_reach_the_floor(experiment):
+    """A rank writes one warning per expired section, and again on each check.
+
+    Counting lines let eight ranks with two sections each look like sixteen.
+    """
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    _launcher_log(nvrx, warnings={3: 8}, kills=64, repeats=4)
+
+    assert nvrx_launcher.section_timeout_evidence(cycle) is None
+
+
+def test_the_tally_separates_ranks_from_lines(experiment):
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    _launcher_log(nvrx, warnings={3: 64}, kills=64, repeats=3)
+
+    tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
+    assert "64 ranks reported" in tally
+    assert "192 lines" in tally

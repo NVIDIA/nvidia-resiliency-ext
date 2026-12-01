@@ -43,8 +43,14 @@ _SECTION_TIMEOUT_TEMPLATE = (
 
 _KILLED_RE = re.compile(r"Rank monitor sent SIGCONT then SIGKILL to the rank", re.IGNORECASE)
 
+#: The launcher's own line prefix, which names the host and the rank that
+#: wrote the line: ``[node0001-T15] [workload:13(1) infra:925(0)]``. Without
+#: it a count of lines is not a count of ranks - one rank writes one warning
+#: per expired section, and writes again on every check.
+_REPORTER_RE = re.compile(r"\[(?P<node>[^\]\s]+)\]\s*\[workload:(?P<rank>\d+)")
+
 #: A single warning is one rank briefly over its limit. The monitor firing
-#: shows up as thousands of ranks reporting at once, so a handful of lines is
+#: shows up as thousands of ranks reporting at once, so a handful is
 #: deliberately not enough to be worth appending.
 _MIN_RANKS_REPORTING = 16
 
@@ -71,6 +77,13 @@ def launcher_log_dir(log_path: str, job_id: str) -> str:
     logs_dir = os.path.dirname(os.path.abspath(log_path))
     experiment = os.path.dirname(logs_dir)
     return os.path.join(experiment, "nvrx", job_id, "logs")
+
+
+def _reporter(line: str) -> str | None:
+    """Which rank wrote this line, from the launcher's own prefix."""
+
+    match = _REPORTER_RE.search(line)
+    return f"{match.group('node')}:{match.group('rank')}" if match else None
 
 
 def section_timeout_evidence(
@@ -104,7 +117,8 @@ def section_timeout_evidence(
     pattern = re.compile(_SECTION_TIMEOUT_TEMPLATE.format(cycle=cycle_id))
     examples: list[SiblingLine] = []
     kill_examples: list[SiblingLine] = []
-    reporting = 0
+    reporters: set[str] = set()
+    warnings = 0
     killed = 0
     for name in names:
         path = os.path.join(directory, name)
@@ -118,7 +132,8 @@ def section_timeout_evidence(
                 for number, line in enumerate(handle, start=1):
                     stripped = line.strip()
                     if pattern.search(stripped):
-                        reporting += 1
+                        warnings += 1
+                        reporters.add(_reporter(stripped) or f"line-{number}")
                         if len(examples) < _MAX_EXAMPLES:
                             examples.append(
                                 SiblingLine(
@@ -141,7 +156,7 @@ def section_timeout_evidence(
         except OSError:
             continue
 
-    if reporting < _MIN_RANKS_REPORTING:
+    if len(reporters) < _MIN_RANKS_REPORTING:
         return None
 
     lines = [*examples, *kill_examples]
@@ -150,16 +165,18 @@ def section_timeout_evidence(
             origin="nvrx",
             origin_line=None,
             text=(
-                f"{reporting} ranks reported the section over its timeout in cycle"
-                f" {cycle_id}, and the rank monitor recorded {killed} SIGKILLs"
-                " (not cycle-tagged, so they may belong to another cycle of this job)"
+                f"{len(reporters)} ranks reported the section over its timeout in"
+                f" cycle {cycle_id} ({warnings} lines, since a rank writes one per"
+                f" expired section and again on every check), and the rank monitor"
+                f" recorded {killed} SIGKILLs (not cycle-tagged, so they may belong"
+                " to another cycle of this job)"
             ),
         )
     )
     return SiblingEvidence(
         heading=_HEADING,
         lines=tuple(lines),
-        omitted=max(0, reporting + killed - len(examples) - len(kill_examples)),
+        omitted=max(0, warnings + killed - len(examples) - len(kill_examples)),
     )
 
 
