@@ -252,6 +252,12 @@
       "name": "Fabric resource allocation failure at init (NVLS / multicast)",
       "description": "A node cannot acquire a fabric resource while communicators are being built, before any iteration completes: NCCL WARN from nvlsAllocateMem 'Failed to bind NVLink SHARP (NVLS) Multicast memory', commonly with CUDA error 802 'system not yet initialized', or an equivalent multicast/fabric allocation failure on one node. Its own ranks then raise a DistBackendError 'unhandled cuda error' and every other rank reports 'remote process exited or there was a network error'. Those peer reports are the cascade, not the cause - pick this rather than cat 13 when an allocation failure names the node that went first. Zero completed iterations is required: the allocation is attempted during setup, so a job that reached training did not fail this way. Use cat 7 instead when the log carries an Xid, ECC or peer-access hardware fault rather than an allocation refusal. The refusal is bound to one node or rack; the workload is unmodified and runs elsewhere, which is what separates this from a workload fault.",
       "decision": "EXCLUDED"
+    },
+    {
+      "id": 43,
+      "name": "NVRx section timeout / rank monitor killed the ranks",
+      "description": "Fault tolerance decided a named section ran past its configured timeout and killed the ranks. The application log records none of the decision - only the wake, as surviving ranks notice the killed ones vanish, which reads like a collective hang, a lost peer or a dataloader stall. The launcher's own log, appended to this log from nvrx/, carries it: \"[Cycle N] Section '<name>' has been open for X seconds. Timeout is Y seconds\" from many ranks at once, together with \"Rank monitor sent SIGCONT then SIGKILL to the rank\". Require both. The section-over-timeout line alone is ranks running slowly and recovering, which is not this category; one cycle of one job logged a thousand of them and no kills at all. The SIGKILL lines are not cycle-tagged, so a count of them is reported rather than an attribution. What made the section slow is not in this evidence - if the log shows a cause for the stall, that cause is the category and this is the mechanism that ended the run.",
+      "decision": "RESTART"
     }
   ]
 }
