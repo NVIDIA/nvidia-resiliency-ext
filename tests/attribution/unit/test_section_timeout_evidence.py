@@ -29,12 +29,12 @@ APP_LOG = (
 )
 
 
-def _prefix(rank: int, level: str) -> str:
+def _prefix(rank: int, level: str, ms: int = 440) -> str:
     """The launcher's own line prefix, which names the host and the rank."""
 
     node = f"node{rank // 8:04d}-T{rank % 8:02d}"
     return (
-        f"2026-11-22 16:07:{rank % 60:02d},440 [{level}] [{node}]"
+        f"2026-11-22 16:07:{rank % 60:02d},{ms:03d} [{level}] [{node}]"
         f" [workload:{rank}(0) infra:{900 + rank}(0)] rank_monitor_server.py:639"
     )
 
@@ -322,3 +322,25 @@ def test_a_later_cycles_timeout_closes_this_cycles_window(experiment):
 
     tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
     assert "recorded 0 rank-monitor stops" in tally, "cycle 4's kills are not cycle 3's"
+
+
+def test_a_stop_in_the_same_second_as_the_next_cycles_warning_is_not_ours(experiment):
+    """With dumps disabled the monitor stops a rank right after warning.
+
+    One second is wide enough to hold the next cycle's first warning and the
+    stops that follow it, so truncating to the second handed them to us.
+    """
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)]
+    # cycle 4 warns at .100, and is stopped at .500 of the very same second
+    body += [
+        _warning(4, rank).replace("16:07:", "16:09:").replace(",440", ",100") for rank in range(64)
+    ]
+    body += [_kill(rank).replace("16:07:", "16:09:").replace(",440", ",500") for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+
+    tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
+    assert "recorded 0 rank-monitor stops" in tally

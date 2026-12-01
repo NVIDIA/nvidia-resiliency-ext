@@ -30,7 +30,7 @@ import datetime
 import logging
 import os
 import re
-from typing import Sequence
+from typing import NamedTuple, Sequence
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 
@@ -57,8 +57,11 @@ _KILLED_RE = re.compile(
 #: per expired section, and writes again on every check.
 _REPORTER_RE = re.compile(r"\[(?P<node>[^\]\s]+)\]\s*\[workload:(?P<rank>\d+)")
 
-#: The launcher's own timestamp, ``2026-11-24 13:20:55,132``.
-_WHEN_RE = re.compile(r"^(?P<when>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+")
+#: The launcher's own timestamp, ``2026-11-24 13:20:55,132``. The
+#: milliseconds are kept: with dumps disabled the monitor stops a rank
+#: immediately after warning about it, so a whole second is wide enough to
+#: hold both the next cycle's first warning and the stops that follow it.
+_WHEN_RE = re.compile(r"^(?P<when>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(?P<ms>\d+)")
 
 #: A kill belongs after the warnings that caused it, never meaningfully
 #: before, so the window opens only slightly early and closes late. It has to
@@ -107,7 +110,7 @@ def _kill_scope(window: tuple[float, float] | None) -> str:
 
     if window is None:
         return "(not cycle-tagged, and this cycle's warnings carry no usable time)"
-    first, last = window
+    first, last = window.start, window.end
     return (
         "between "
         + datetime.datetime.fromtimestamp(first).isoformat(timespec="seconds")
@@ -127,9 +130,10 @@ def _when(line: str) -> float | None:
     if match is None:
         return None
     try:
-        return datetime.datetime.strptime(match.group("when"), "%Y-%m-%d %H:%M:%S").timestamp()
+        whole = datetime.datetime.strptime(match.group("when"), "%Y-%m-%d %H:%M:%S").timestamp()
     except ValueError:
         return None
+    return whole + int(match.group("ms")) / 1000.0
 
 
 def _kill_window(
@@ -174,12 +178,25 @@ def _kill_window(
     if first is None:
         return None
     end = (last or first) + _KILL_WINDOW_TRAIL_SECONDS
-    if next_cycle is not None and next_cycle > (last or first):
-        end = min(end, next_cycle)
-    return first - _KILL_WINDOW_LEAD_SECONDS, end
+    open_ended = True
+    if next_cycle is not None and next_cycle > (last or first) and next_cycle < end:
+        # The next cycle has started complaining; its stops are its own, and
+        # the boundary excludes the instant it began.
+        end, open_ended = next_cycle, False
+    return _KillWindow(first - _KILL_WINDOW_LEAD_SECONDS, end, open_ended)
 
 
-def _within(window: tuple[float, float] | None, when: float | None) -> bool:
+class _KillWindow(NamedTuple):
+    """When a stop could have been caused by this cycle's timeout."""
+
+    start: float
+    end: float
+    #: False when ``end`` is the moment a later cycle began complaining, which
+    #: belongs to that cycle rather than this one.
+    end_inclusive: bool
+
+
+def _within(window: "_KillWindow | None", when: float | None) -> bool:
     """Is a kill close enough in time to belong to this cycle's timeout?"""
 
     if window is None:
@@ -188,8 +205,9 @@ def _within(window: tuple[float, float] | None, when: float | None) -> bool:
         return True
     if when is None:
         return False
-    first, last = window
-    return first <= when <= last
+    if when < window.start:
+        return False
+    return when <= window.end if window.end_inclusive else when < window.end
 
 
 def _reporter(line: str) -> str | None:
