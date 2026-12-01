@@ -73,6 +73,7 @@ def _launcher_log(
     kills: int,
     name: str | None = None,
     repeats: int = 1,
+    stale_kills: int = 0,
 ) -> str:
     """``warnings`` maps a cycle to how many distinct ranks reported it.
 
@@ -85,6 +86,8 @@ def _launcher_log(
         for _ in range(repeats):
             body += [_warning(cycle, rank) for rank in range(count)]
     body += [_kill(rank) for rank in range(kills)]
+    # Kills from an earlier cycle of the same job, hours before.
+    body += [_kill(rank).replace("16:07:", "12:10:") for rank in range(stale_kills)]
     path = nvrx / (name or f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log")
     path.write_text("\n".join(body) + "\n")
     return str(path)
@@ -240,3 +243,26 @@ def test_the_tally_separates_ranks_from_lines(experiment):
     tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
     assert "64 ranks reported" in tally
     assert "192 lines" in tally
+
+
+def test_kills_from_an_earlier_cycle_are_not_counted(experiment):
+    """The kill lines carry no cycle, so only time can place them.
+
+    On a job that timed out more than once, the first kills in the file are
+    from the first timeout: one real launcher log had this cycle's warnings
+    at 13:20 and the kills being shown were from 12:10.
+    """
+
+    _, logs, nvrx = experiment
+    cycle = _cycle_log(logs, 3)
+    _launcher_log(nvrx, warnings={3: 64}, kills=64, stale_kills=500)
+
+    found = nvrx_launcher.section_timeout_evidence(cycle)
+    tally = found.lines[-1].text
+
+    assert "recorded 64 SIGKILLs" in tally, "the 500 stale kills must not be counted"
+    assert "the window this cycle's warnings span" in tally
+    # Every kill shown is from this cycle's window, not the earlier one.
+    for line in found.lines:
+        if "SIGCONT then SIGKILL" in line.text:
+            assert "12:10:" not in line.text

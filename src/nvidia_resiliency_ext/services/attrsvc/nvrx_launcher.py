@@ -26,9 +26,11 @@ than a boolean that would have called that cycle a kill.
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import re
+from typing import Sequence
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 
@@ -48,6 +50,16 @@ _KILLED_RE = re.compile(r"Rank monitor sent SIGCONT then SIGKILL to the rank", r
 #: it a count of lines is not a count of ranks - one rank writes one warning
 #: per expired section, and writes again on every check.
 _REPORTER_RE = re.compile(r"\[(?P<node>[^\]\s]+)\]\s*\[workload:(?P<rank>\d+)")
+
+#: The launcher's own timestamp, ``2026-11-24 13:20:55,132``.
+_WHEN_RE = re.compile(r"^(?P<when>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d+")
+
+#: The kill lines carry no cycle, so they are bounded by the window the
+#: cycle's own warnings span, widened by this much. Without it the first
+#: kills in the file are reported, and on a job that timed out more than
+#: once those are from an earlier cycle: on one run the warnings were at
+#: 13:20 and the kills shown were from 12:10.
+_KILL_WINDOW_MARGIN_SECONDS = 300.0
 
 #: A single warning is one rank briefly over its limit. The monitor firing
 #: shows up as thousands of ranks reporting at once, so a handful is
@@ -77,6 +89,74 @@ def launcher_log_dir(log_path: str, job_id: str) -> str:
     logs_dir = os.path.dirname(os.path.abspath(log_path))
     experiment = os.path.dirname(logs_dir)
     return os.path.join(experiment, "nvrx", job_id, "logs")
+
+
+def _kill_scope(window: tuple[float, float] | None) -> str:
+    """How the kill count was bounded, said plainly."""
+
+    if window is None:
+        return "(not cycle-tagged, and this cycle's warnings carry no usable time)"
+    first, last = window
+    return (
+        "within "
+        + datetime.datetime.fromtimestamp(first).isoformat(timespec="seconds")
+        + " to "
+        + datetime.datetime.fromtimestamp(last).isoformat(timespec="seconds")
+        + ", the window this cycle's warnings span (the kill lines carry no cycle"
+        " of their own, so they are placed by time)"
+    )
+
+
+def _when(line: str) -> float | None:
+    """The launcher's own timestamp for a line, or ``None``."""
+
+    match = _WHEN_RE.match(line)
+    if match is None:
+        return None
+    try:
+        return datetime.datetime.strptime(match.group("when"), "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
+
+
+def _warning_window(
+    directory: str,
+    names: Sequence[str],
+    pattern: re.Pattern[str],
+) -> tuple[float, float] | None:
+    """When this cycle's section warnings start and stop."""
+
+    first = last = None
+    for name in names:
+        path = os.path.join(directory, name)
+        try:
+            if os.path.getsize(path) > _MAX_BYTES:
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if not pattern.search(line):
+                        continue
+                    when = _when(line.strip())
+                    if when is None:
+                        continue
+                    first = when if first is None else min(first, when)
+                    last = when if last is None else max(last, when)
+        except OSError:
+            continue
+    return None if first is None else (first, last or first)
+
+
+def _within(window: tuple[float, float] | None, when: float | None) -> bool:
+    """Is a kill close enough in time to belong to this cycle's timeout?"""
+
+    if window is None:
+        # No window to judge by, so every kill is reported and the tally says
+        # they are not cycle-tagged.
+        return True
+    if when is None:
+        return False
+    first, last = window
+    return first - _KILL_WINDOW_MARGIN_SECONDS <= when <= last + _KILL_WINDOW_MARGIN_SECONDS
 
 
 def _reporter(line: str) -> str | None:
@@ -115,6 +195,18 @@ def section_timeout_evidence(
         return None
 
     pattern = re.compile(_SECTION_TIMEOUT_TEMPLATE.format(cycle=cycle_id))
+    readable = [
+        name
+        for name in names
+        if not (
+            allowed_root
+            and not path_is_under_allowed_root(os.path.join(directory, name), allowed_root)
+        )
+    ]
+    # First pass: when did this cycle's warnings happen? The kill lines are
+    # not cycle-tagged, so that window is the only thing that can place them.
+    window = _warning_window(directory, readable, pattern)
+
     examples: list[SiblingLine] = []
     kill_examples: list[SiblingLine] = []
     reporters: set[str] = set()
@@ -144,6 +236,8 @@ def section_timeout_evidence(
                             )
                         continue
                     if _KILLED_RE.search(stripped):
+                        if not _within(window, _when(stripped)):
+                            continue
                         killed += 1
                         if len(kill_examples) < _MAX_EXAMPLES:
                             kill_examples.append(
@@ -168,8 +262,7 @@ def section_timeout_evidence(
                 f"{len(reporters)} ranks reported the section over its timeout in"
                 f" cycle {cycle_id} ({warnings} lines, since a rank writes one per"
                 f" expired section and again on every check), and the rank monitor"
-                f" recorded {killed} SIGKILLs (not cycle-tagged, so they may belong"
-                " to another cycle of this job)"
+                f" recorded {killed} SIGKILLs {_kill_scope(window)}"
             ),
         )
     )
