@@ -18,6 +18,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
 from nvidia_resiliency_ext.services.attrsvc import host_oom
+from nvidia_resiliency_ext.services.attrsvc import slurm_out as slurm_out_reader
 from nvidia_resiliency_ext.services.attrsvc.sibling_evidence import (
     SiblingEvidence,
     SiblingEvidenceSource,
@@ -337,7 +338,7 @@ def test_an_oversized_batch_output_is_skipped_rather_than_half_read(experiment, 
     _, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
     _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
-    monkeypatch.setattr(host_oom, "_MAX_SCAN_BYTES", 1)
+    monkeypatch.setattr(slurm_out_reader, "MAX_SCAN_BYTES", 1)
 
     assert host_oom.host_oom_evidence(cycle) is None
 

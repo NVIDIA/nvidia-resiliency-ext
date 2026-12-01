@@ -23,6 +23,8 @@ already describes the case fires, and the retry policy applies as written.
 from __future__ import annotations
 
 import logging
+import os
+import re
 from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
@@ -35,6 +37,88 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
 logger = logging.getLogger(__name__)
 
 
+#: ``<name>_<job>_date_<date>_time_<time>_cycle<n>.log``, the launcher's
+#: naming for one cycle of one run. Everything a probe needs to know about
+#: which run and which attempt it is looking at comes from this name.
+_CYCLE_LOG_RE = re.compile(r"^(?P<stem>.+_(?P<job>\d{4,})_date_.+)_cycle(?P<cycle>\d+)\.log$")
+
+#: A record further than this from every cycle of the job belongs to none of
+#: them, and guessing is worse than missing it.
+MAX_CYCLE_SPAN_SECONDS = 3600.0
+
+
+def cycle_job_id(log_path: str) -> str | None:
+    """The job this cycle log belongs to, from its name."""
+
+    match = _CYCLE_LOG_RE.match(os.path.basename(log_path))
+    return match.group("job") if match is not None else None
+
+
+def cycle_number(log_path: str) -> int | None:
+    """Which attempt of that job this log covers."""
+
+    match = _CYCLE_LOG_RE.match(os.path.basename(log_path))
+    return int(match.group("cycle")) if match is not None else None
+
+
+@dataclass(frozen=True)
+class CycleClaim:
+    """Which records from a job-wide sibling file belong to this cycle.
+
+    A sibling file covers the whole job, so anything read from one has to be
+    placed in a cycle before it can be used: a job that is OOM-killed on cycle
+    2 and dies of something else on cycle 3 must not have both cycles called
+    host OOM.
+
+    What places it is the moment each cycle's log stopped being written. A
+    record goes to the cycle whose log stopped nearest to it, because the two
+    are written by the same ending: the scheduler records the kill as the step
+    dies, sometimes a minute or two ahead of the log's last teardown line,
+    sometimes seconds behind it. Nearest rather than a window on either side,
+    because cycles can end seconds apart - two ended 43s apart on the run this
+    was corrected against - and fixed windows around each of them overlap.
+    """
+
+    #: When this cycle's log stopped being written.
+    end: float
+    #: When every cycle of this job stopped, including this one.
+    cycle_ends: tuple[float, ...]
+
+    def claims(self, when: float) -> bool:
+        if when is None or abs(when - self.end) > MAX_CYCLE_SPAN_SECONDS:
+            return False
+        # Ties go to the earlier cycle, so exactly one cycle claims a record.
+        nearest = min(self.cycle_ends, key=lambda end: (abs(when - end), end))
+        return nearest == self.end
+
+
+def cycle_claim(log_path: str) -> CycleClaim | None:
+    """What this cycle's log can claim from the files beside it."""
+
+    try:
+        end = os.path.getmtime(log_path)
+    except OSError:
+        return None
+
+    ends = {end}
+    match = _CYCLE_LOG_RE.match(os.path.basename(log_path))
+    if match is not None:
+        sibling_re = re.compile(rf"^{re.escape(match.group('stem'))}_cycle\d+\.log$")
+        directory = os.path.dirname(os.path.abspath(log_path))
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            names = []
+        for name in names:
+            if not sibling_re.match(name):
+                continue
+            try:
+                ends.add(os.path.getmtime(os.path.join(directory, name)))
+            except OSError:
+                continue
+    return CycleClaim(end=end, cycle_ends=tuple(sorted(ends)))
+
+
 @dataclass(frozen=True)
 class SiblingLine:
     """One line read from a file other than the log under analysis."""
@@ -43,12 +127,16 @@ class SiblingLine:
     #: the experiment directory rather than absolute, so it survives a mount
     #: that is spelled differently on the host that reads the alert.
     origin: str
-    origin_line: int
+    #: ``None`` for a statement about the directory rather than a line in one
+    #: of its files, such as how many outputs agree with each other.
+    origin_line: int | None
     text: str
 
     def rendered(self) -> str:
         # The origin travels in the text because the line number this gets in
         # the source view is a position in that view and exists in no file.
+        if self.origin_line is None:
+            return f"[{self.origin}/] {self.text}"
         return f"[{self.origin}:{self.origin_line}] {self.text}"
 
 
