@@ -1149,6 +1149,10 @@ class L0Bundle:
     selected_observed_failure: FailureEvidence | None = None
     cascades: Sequence[CascadeEvidence] = field(default_factory=tuple)
     cause_confirmations: Sequence[FailureEvidence] = field(default_factory=tuple)
+    #: Every cause the log confirms, by registry id, before the sample that
+    #: ``cause_confirmations`` keeps for the model, and without the ones the
+    #: run went on to make progress past.
+    confirmed_cause_registry_ids: Sequence[str] = field(default_factory=tuple)
     failure_episodes: Sequence[FailureEpisode] = field(default_factory=tuple)
     distributed_failure_incidents: Sequence[DistributedFailureIncident] = field(
         default_factory=tuple

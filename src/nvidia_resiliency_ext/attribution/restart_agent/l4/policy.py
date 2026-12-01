@@ -807,6 +807,12 @@ def _match_policy_context(
         host_oom.enabled
         and current_facts is not None
         and HOST_OOM_CONFIRMATION_ID in current_facts.cause_confirmations
+        # The attempt has to have ended on a fault. A log where the kernel
+        # took a rank and the run then carried on is a recovered event, and
+        # spending this budget on it would stop a job for something it
+        # survived.
+        and current_facts.fault_outcome
+        in {FaultOutcome.TERMINAL.value, FaultOutcome.UNRESOLVED.value}
     ):
         effective = EffectiveRetryPolicy(
             source="policy_context",

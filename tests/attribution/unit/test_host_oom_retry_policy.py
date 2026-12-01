@@ -189,3 +189,103 @@ def test_the_context_can_be_turned_off():
     )
 
     assert policy.effective_policy.policy_context_id != HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID
+
+
+def test_a_recovered_oom_does_not_spend_the_budget():
+    """The kernel took a rank and the run kept going; nothing ended here."""
+
+    policy = evaluate_policy(
+        L4PolicyInput(
+            primary=_primary(*WANDERING_ROOTS[1]),
+            current_failure_facts=AttemptFailureFacts(
+                source=AttemptFailureFactsSource.L0_DETERMINISTIC,
+                root_fingerprint=WANDERING_ROOTS[1][0],
+                root_fingerprint_source=WANDERING_ROOTS[1][1],
+                # The attempt did not end on a fault.
+                fault_outcome=None,
+                primary_line=100,
+                cause_confirmations=(HOST_OOM_CONFIRMATION_ID,),
+            ),
+            history=_history((HOST_OOM_CONFIRMATION_ID,)),
+        )
+    ).retry_policy
+
+    assert policy.effective_policy.policy_context_id != HOST_OOM_CONFIRMATION_RETRY_CONTEXT_ID
+
+
+def test_a_confirmation_the_run_progressed_past_is_not_confirmed(tmp_path):
+    """L0 must not report a cause the log shows the run recovered from."""
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
+
+    log = tmp_path / "job.log"
+    log.write_text(
+        "\n".join(
+            [
+                "0: [2026-02-16 11:35:00] iteration 41/100 | consumed samples: 1024 |",
+                "7: Killed",
+                (
+                    "7: slurmstepd: error: Detected 1 oom_kill events in StepId=1.0. "
+                    "Some of the step tasks have been OOM Killed."
+                ),
+                "0: [2026-02-16 11:36:00] iteration 42/100 | consumed samples: 2048 |",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    bundle = build_l0_bundle(str(log))
+
+    assert any(e.registry_id == HOST_OOM_CONFIRMATION_ID for e in bundle.cause_confirmations)
+    assert HOST_OOM_CONFIRMATION_ID not in bundle.confirmed_cause_registry_ids
+
+
+def test_a_confirmation_among_many_survives_the_model_sample(tmp_path):
+    """cause_confirmations keeps the first two and the last, for the prompt.
+
+    A host-OOM record between other confirmations falls out of that sample,
+    and a budget reading the sample would never see it.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
+
+    cuda = "0: [rank0] NCCL WARN Cuda failure 2 'out of memory'"
+    log = tmp_path / "job.log"
+    log.write_text(
+        "\n".join(
+            [
+                cuda,
+                cuda,
+                (
+                    "7: slurmstepd: error: Detected 3 oom_kill events in StepId=1.0. "
+                    "Some of the step tasks have been OOM Killed."
+                ),
+                cuda,
+                cuda,
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    bundle = build_l0_bundle(str(log))
+    sampled = {e.registry_id for e in bundle.cause_confirmations}
+
+    assert HOST_OOM_CONFIRMATION_ID not in sampled, "the sample drops it, as expected"
+    assert HOST_OOM_CONFIRMATION_ID in bundle.confirmed_cause_registry_ids
+
+
+def test_a_budget_larger_than_the_retained_history_is_rejected():
+    from nvidia_resiliency_ext.attribution.restart_agent.config import parse_restart_agent_config
+
+    base = {
+        "schema_version": "restart_agent_config.v1",
+        "config_id": "host-oom-budget",
+        "config_version": 1,
+        "enrichment": {"enabled": False},
+        "runtime": {"history": {"max_attempts_per_job": 10}},
+    }
+    with pytest.raises(ValueError, match="can never be reached"):
+        parse_restart_agent_config(
+            {**base, "policy_contexts": {"host_oom_confirmation_retry": {"allowed_retries": 11}}},
+            environ={},
+        )
