@@ -39,7 +39,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
     LogSource,
 )
 
-from . import host_oom, nvrx_launcher, scheduler_cancellation
+from . import host_oom, node_health, nvrx_launcher, scheduler_cancellation
 from .config import PRINT_PREVIEW_MAX_BYTES, Settings
 from .restart_agent_backend import (
     LogConvergencePolicy,
@@ -150,10 +150,16 @@ def _sibling_evidence_factory(
     def section_timeout_probe(log_path: str) -> host_oom.SiblingEvidence | None:
         return nvrx_launcher.probe(log_path, allowed_root=allowed_root)
 
-    logger.info("Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout)")
+    def node_health_probe(log_path: str) -> host_oom.SiblingEvidence | None:
+        return node_health.probe(log_path, allowed_root=allowed_root)
+
+    logger.info(
+        "Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout,"
+        " node health)"
+    )
     return sibling_evidence_log_source_factory(
         build_log_source_factory(restart_config),
-        (host_oom_probe, cancellation_probe, section_timeout_probe),
+        (host_oom_probe, cancellation_probe, section_timeout_probe, node_health_probe),
     )
 
 

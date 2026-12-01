@@ -157,6 +157,19 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # The launcher refusing a node at the rendezvous. A root candidate
+        # because on these runs nothing else is: a node that never joins
+        # writes no failure, and the application log holds only the ranks
+        # that did start losing their peers.
+        registry_id="node_health_check_failed",
+        pattern=re.compile(
+            r"UnhealthyNodeException:\s*Node\s+\S+\s+"
+            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+)",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         # slurmstepd's own marker for a step that was stopped rather than one
         # that ended. Category 1 names it, but nothing matched it, because the
         # marker says neither "scancel" nor "user" - it says who was told to
@@ -346,6 +359,7 @@ _REGISTRY_TRIGGER_TERMS = (
     "scancel",
     "cancelled by user",
     "cancelled at",
+    "unhealthynodeexception",
     "no such file",
     "permission denied",
     "invalid ",
@@ -415,6 +429,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
     "scheduler_cancellation_marker": ("cancelled at",),
+    "node_health_check_failed": ("unhealthynodeexception",),
     "host_oom_task_killed": ("out of memory",),
     "linux_oom_kill_confirmation": (
         "oom_kill",
