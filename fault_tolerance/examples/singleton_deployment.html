@@ -134,11 +134,6 @@ then enqueues K generations.</p>
 </dd>
 <dt><code class="docutils literal notranslate"><span class="pre">slurm/README.md</span></code></dt><dd><p>Run modes, prerequisites, knobs, and hot vs cold spares.</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">watch/</span></code></dt><dd><p><code class="docutils literal notranslate"><span class="pre">nvrx-watch</span></code>: an out-of-job watcher that reconciles the chain and detects restart
-anomalies – restart storms, restarts that never advance the checkpoint iteration,
-and stalled cycles. Reads NVRx cycle-info files, so its anomaly detection is
-scheduler-independent. See <code class="docutils literal notranslate"><span class="pre">watch/DESIGN.md</span></code>.</p>
-</dd>
 </dl>
 <section id="quick-start">
 <h2>Quick start<a class="headerlink" href="#quick-start" title="Link to this heading"></a></h2>
@@ -184,11 +179,10 @@ simple hot-spare mode by setting <code class="docutils literal notranslate"><spa
 <span class="nv">NVRX_CHAIN_DEPTH</span><span class="o">=</span><span class="m">8</span><span class="w"> </span><span class="nv">NVRX_TIME_LIMIT</span><span class="o">=</span><span class="m">02</span>:00:00<span class="w"> </span>./submit_chain.sh
 </pre></div>
 </div>
-<p>Then watch the run from a login node by its Slurm job id (name, owner and work dir
-resolve from Slurm; observe-only by default, <code class="docutils literal notranslate"><span class="pre">--act</span></code> cancels pending cold-spare tasks
-from an orphaned generation):</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">cd</span><span class="w"> </span>../watch
-python3<span class="w"> </span>-m<span class="w"> </span>nvrx_watch<span class="w"> </span>&lt;job_id&gt;
+<p>To monitor the run from a login node, inspect the array tasks and the cycle records:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">array_job_id</span><span class="o">=</span><span class="m">12345</span><span class="w">  </span><span class="c1"># use the array job ID printed by sbatch</span>
+squeue<span class="w"> </span>-r<span class="w"> </span>-j<span class="w"> </span><span class="s2">"</span><span class="nv">$array_job_id</span><span class="s2">"</span>
+ls<span class="w"> </span><span class="s2">"</span><span class="nv">$NVRX_WORK_DIR</span><span class="s2">/nvrx/</span><span class="nv">$array_job_id</span><span class="s2">/cycle_infos/"</span>
 </pre></div>
 </div>
 <p>The default is a no-progress shutdown demonstration, not a successful recovery
@@ -197,10 +191,9 @@ is experimental. See the Slurm README for timeout/warmup overrides and the
 checkpoint-before-fault checks required for the hand-off mode.</p>
 <p>Array concurrency is not atomic initial admission. The singleton dependency
 serializes generations without reserving capacity or guaranteeing a startup
-time. A hard loss of task 0 can prevent its EXIT trap from running; observe-only
-watching does not itself clean up the generation. Owner-enabled <code class="docutils literal notranslate"><span class="pre">--act</span></code> releases
-pending orphaned spares only. Confirm all old tasks have ended before expecting
-the successor to start.</p>
+time. A hard loss of task 0 can prevent its EXIT trap from running. Check for
+stranded tasks and confirm the old generation has drained before expecting the
+successor to start.</p>
 </section>
 </section>
 
