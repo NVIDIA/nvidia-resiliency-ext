@@ -37,12 +37,6 @@ Files (under ``examples/fault_tolerance/deployment/``):
 ``slurm/README.md``
    Run modes, prerequisites, knobs, and hot vs cold spares.
 
-``watch/``
-   ``nvrx-watch``: an out-of-job watcher that reconciles the chain and detects restart
-   anomalies -- restart storms, restarts that never advance the checkpoint iteration,
-   and stalled cycles. Reads NVRx cycle-info files, so its anomaly detection is
-   scheduler-independent. See ``watch/DESIGN.md``.
-
 Quick start
 -----------
 
@@ -93,14 +87,13 @@ Submit the chain:
    NVRX_MODEL_PROFILE=8b NVRX_TRAIN_TASKS=32 NVRX_HOT_SPARES=1 NVRX_COLD_SPARES=32 \
    NVRX_CHAIN_DEPTH=8 NVRX_TIME_LIMIT=02:00:00 ./submit_chain.sh
 
-Then watch the run from a login node by its Slurm job id (name, owner and work dir
-resolve from Slurm; observe-only by default, ``--act`` cancels pending cold-spare tasks
-from an orphaned generation):
+To monitor the run from a login node, inspect the array tasks and the cycle records:
 
 .. code-block:: bash
 
-   cd ../watch
-   python3 -m nvrx_watch <job_id>
+   array_job_id=12345  # use the array job ID printed by sbatch
+   squeue -r -j "$array_job_id"
+   ls "$NVRX_WORK_DIR/nvrx/$array_job_id/cycle_infos/"
 
 The default is a no-progress shutdown demonstration, not a successful recovery
 test. Section timeouts and async-save settings are fixed; automatic calibration
@@ -109,7 +102,6 @@ checkpoint-before-fault checks required for the hand-off mode.
 
 Array concurrency is not atomic initial admission. The singleton dependency
 serializes generations without reserving capacity or guaranteeing a startup
-time. A hard loss of task 0 can prevent its EXIT trap from running; observe-only
-watching does not itself clean up the generation. Owner-enabled ``--act`` releases
-pending orphaned spares only. Confirm all old tasks have ended before expecting
-the successor to start.
+time. A hard loss of task 0 can prevent its EXIT trap from running. Check for
+stranded tasks and confirm the old generation has drained before expecting the
+successor to start.
