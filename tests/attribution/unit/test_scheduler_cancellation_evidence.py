@@ -326,3 +326,21 @@ def test_the_array_wording_is_recognised(experiment):
     found = scheduler_cancellation.cancellation_evidence(cycle)
     tally = next(line for line in found.rendered() if "batch outputs" in line)
     assert "cancelling all remaining tasks of the array" in tally
+
+
+def test_category_41_defers_to_the_categories_that_outrank_it():
+    """Of nine real cat-41 alerts, none was a lost dataloader worker.
+
+    Five were scheduler cancellations, two were accelerator faults earlier in
+    the same log, one was a node health-check failure, one was unexplained.
+    Both surfaces that are visible in the evidence now say so in the text.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
+
+    description = category_by_id(41).description
+
+    assert "is cat 1, and the EOF is teardown" in description
+    assert "That is cat 7, and the IPC reset is teardown" in description
+    # Cat 7 is the one being deferred to, and it still describes the fault.
+    assert "peer-access failure" in category_by_id(7).description
