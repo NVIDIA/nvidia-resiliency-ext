@@ -461,3 +461,28 @@ def test_a_self_abort_is_not_reported_as_an_outside_kill(experiment):
     assert "SIGABRT" in tally
     assert "aborting itself" in tally
     assert "outside" not in tally, "a self-abort must not read as an external kill"
+
+
+def test_a_self_abort_confirms_a_cause_rather_than_being_one():
+    """-6 cannot be the root; the reason it aborted is in the log above it.
+
+    As a root candidate it outranked an uncorrectable NVLink error in the same
+    cycle three runs out of three, sending the verdict to the off-file
+    category instead of the hardware one.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    rows = {row.registry_id: row for row in MVP_SIGNATURES}
+    killed, aborted = rows["worker_exited_on_signal"], rows["worker_self_aborted"]
+
+    assert killed.role == RegistryRole.ROOT_CANDIDATE.value
+    assert aborted.role == RegistryRole.CAUSE_CONFIRMATION.value
+
+    outside = "failed (exitcode: -9) local_rank: 0 (pid: 1) of binary: numactl"
+    self_abort = "failed (exitcode: -6) local_rank: 3 (pid: 2) of binary: numactl"
+    assert killed.pattern.search(outside) and not aborted.pattern.search(outside)
+    assert aborted.pattern.search(self_abort) and not killed.pattern.search(self_abort)

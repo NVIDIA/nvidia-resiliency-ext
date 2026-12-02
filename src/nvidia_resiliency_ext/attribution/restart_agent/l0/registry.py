@@ -181,11 +181,27 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         # log holds only the surviving ranks noticing the store vanish. A
         # negative code is the signal that killed the process.
         registry_id="worker_exited_on_signal",
+        # Only the codes that mean something outside ended the process. A
+        # worker killed this way leaves no reason anywhere else: slurm did not
+        # see it, and the application log holds only the peers noticing.
         pattern=re.compile(
-            r"failed \(exitcode: -\d+\) local_rank:|a worker exited with -\d+",
+            r"failed \(exitcode: -(?:9|11|15)\) local_rank:" r"|a worker exited with -(?:9|11|15)",
             re.I,
         ),
         role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
+        # SIGABRT is the process ending itself after a fatal error it already
+        # printed, so the reason is in this log and this line confirms it
+        # rather than competing with it. As a root candidate it outranked an
+        # uncorrectable NVLink error in the same cycle, three runs out of
+        # three, and sent the verdict to the off-file category.
+        registry_id="worker_self_aborted",
+        pattern=re.compile(
+            r"failed \(exitcode: -6\) local_rank:|a worker exited with -6",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
         # The rank monitor's own record of ending a cycle: ranks reported a
@@ -475,6 +491,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "host_oom_task_killed": ("out of memory",),
     "nvrx_section_timeout_kill": ("over its timeout", "rank monitor", "rank-monitor"),
     "worker_exited_on_signal": ("exitcode", "local_rank", "worker exited"),
+    "worker_self_aborted": ("exitcode", "local_rank", "worker exited"),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",
