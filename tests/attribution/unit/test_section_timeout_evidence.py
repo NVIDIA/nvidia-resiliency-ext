@@ -407,7 +407,10 @@ def test_the_worker_exit_report_is_read_and_placed_in_its_cycle(experiment):
 
     assert evidence is not None, "cycle 3's failure is the launcher's 'Cycle: 4'"
     assert "exitcode: -9" in evidence.lines[0].text
-    assert "a worker exited with -9" in evidence.lines[-1].text
+    tally = evidence.lines[-1].text
+    assert "a worker exited with -9" in tally
+    # the code alone is ambiguous; what it means is the useful part
+    assert "SIGKILL" in tally and "outside" in tally
     row = next(r for r in MVP_SIGNATURES if r.registry_id == "worker_exited_on_signal")
     assert row.role == RegistryRole.ROOT_CANDIDATE.value
     assert row.pattern.search(evidence.lines[0].text)
@@ -429,3 +432,32 @@ def test_another_cycles_worker_exit_is_not_ours(experiment):
     )
 
     assert nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)) is None
+
+
+def test_a_self_abort_is_not_reported_as_an_outside_kill(experiment):
+    """-6 is the process ending itself, and its reason is in the application log.
+
+    Spelling every negative code as "killed" sent a cycle whose own log held an
+    uncorrectable NVLink error to the off-file category three times out of
+    three, instead of to the hardware one.
+    """
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 4 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -6) local_rank: 3 (pid: 24608) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    tally = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)).lines[-1].text
+
+    assert "SIGABRT" in tally
+    assert "aborting itself" in tally
+    assert "outside" not in tally, "a self-abort must not read as an external kill"

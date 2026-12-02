@@ -353,6 +353,19 @@ _ELASTIC_WHEN_RE = re.compile(
 #: written in the same second; this is slack, not a search.
 _EXIT_WINDOW_SECONDS = 120.0
 
+#: What a negative exit code means, because the three that matter here mean
+#: very different things. SIGABRT is the process ending itself - a fatal error
+#: it already printed - so the reason is usually in the application log. The
+#: other two are something outside ending it, and nothing in the log will say
+#: why. Calling them all "killed" sent a cycle whose own log held an
+#: uncorrectable NVLink error to the off-file category instead.
+_SIGNAL_MEANING = {
+    "-6": "SIGABRT, the process aborting itself after a fatal error it reported",
+    "-9": "SIGKILL, something outside ending it with no warning",
+    "-11": "SIGSEGV, the process crashing",
+    "-15": "SIGTERM, an orderly stop asked for from outside",
+}
+
 _EXIT_HEADING = (
     "--- the launcher's record of the worker that died, read from nvrx/ "
     "(not part of this log) ---"
@@ -445,17 +458,19 @@ def worker_exit_evidence(
         SiblingLine(origin=os.path.join("nvrx", name), origin_line=number, text=text)
         for _, name, number, text, _ in mine[:_MAX_EXAMPLES]
     ]
-    codes = sorted({code for *_, code in mine})
+    codes = sorted({code for *_, code in mine}, key=lambda c: int(c))
+    spelled = ", ".join(
+        f"{code} ({_SIGNAL_MEANING[code]})" if code in _SIGNAL_MEANING else code for code in codes
+    )
     lines.append(
         SiblingLine(
             origin="nvrx",
             origin_line=None,
             text=(
                 f"the launcher restarted cycle {cycle_id} after a worker exited"
-                f" with {', '.join(codes)}"
-                f" ({len(mine)} report{'s' if len(mine) != 1 else ''});"
-                " a negative code is the signal that killed it, and slurm records"
-                " nothing because the job itself kept running"
+                f" with {spelled}"
+                f" ({len(mine)} report{'s' if len(mine) != 1 else ''})."
+                " Slurm records none of this, because the job itself kept running"
             ),
         )
     )
