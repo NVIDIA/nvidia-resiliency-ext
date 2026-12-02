@@ -946,9 +946,18 @@ class AsyncCallsQueue(metaclass=ObjectTracker):
             # disk-read pass and the current checkpoint's D2H copy.
             from .filesystem_async import FileSystemWriterAsync
 
-            self._shm_drain_callback = lambda: self.maybe_finalize_async_calls(
-                blocking=True, no_dist=True
-            )
+            # The drain holds the queue weakly. A strong reference stored on the queue would
+            # form a cycle, so a replaced, unclosed queue would only be freed by the next
+            # garbage collection, and its __del__ would not drain its pending writes before
+            # the new queue reuses the shm tensors.
+            queue_ref = weakref.ref(self)
+
+            def drain():
+                queue = queue_ref()
+                if queue is not None:
+                    queue.maybe_finalize_async_calls(blocking=True, no_dist=True)
+
+            self._shm_drain_callback = drain
             FileSystemWriterAsync.register_shm_drain_callback(self._shm_drain_callback)
             self._shm_drain_writer_cls = FileSystemWriterAsync
 

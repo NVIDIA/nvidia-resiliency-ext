@@ -15,10 +15,12 @@
 
 """Unit tests of the shm drain that a cpu_shm_mode AsyncCallsQueue registers (CPU only)."""
 
+import gc
 import os
 import subprocess
 import sys
 import textwrap
+import weakref
 
 import pytest
 
@@ -64,6 +66,21 @@ def test_repeated_close_does_not_touch_the_registry(monkeypatch):
 
     monkeypatch.setattr(FileSystemWriterAsync, "register_shm_drain_callback", fail)
     monkeypatch.setattr(FileSystemWriterAsync, "unregister_shm_drain_callback", fail)
+    queue.close()
+
+
+def test_replaced_queue_is_freed_at_once():
+    """A replaced, unclosed queue must be freed by reference counting, so that its __del__
+    drains its pending writes before the new queue reuses the shm tensors."""
+    gc.disable()
+    try:
+        queue = AsyncCallsQueue(persistent=False, cpu_shm_mode=True)
+        old = weakref.ref(queue)
+        queue = AsyncCallsQueue(persistent=False, cpu_shm_mode=True)
+        assert old() is None
+        assert FileSystemWriterAsync._shm_drain_callback is queue._shm_drain_callback
+    finally:
+        gc.enable()
     queue.close()
 
 
