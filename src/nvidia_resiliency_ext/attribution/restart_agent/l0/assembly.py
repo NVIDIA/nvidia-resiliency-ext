@@ -264,6 +264,19 @@ _IDENTITY_REASON_NEARBY_PRECURSOR = "nearby_high_signal_error_precedes_failure_e
 _IDENTITY_REASON_CAUSE_CONFIRMATION = "explicit_cause_confirmation"
 _IDENTITY_REASON_RDMA_PORT_LIFECYCLE = "nccl_rdma_port_error_lifecycle"
 _GENERIC_OBSERVED_REGISTRY_ID = "observed_exception"
+
+#: Rows that name a fault the hardware itself reported. A rank cannot keep
+#: talking to a GPU or a link that is gone, so the transport errors that
+#: follow one of these are its wake rather than a second, separate cause.
+_HARDWARE_FAULT_REGISTRY_IDS = frozenset({"gpu_hardware_fault", "peer_gpu_memory_access_failure"})
+
+#: Deliberately narrow: a reset or broken pipe is what a dead peer looks like
+#: from the other end. EOFError is left out - it is what a lost dataloader
+#: worker also looks like, and demoting it would decide category 41 here
+#: instead of where that question belongs.
+_TRANSPORT_WAKE_EXCEPTION_RE = re.compile(
+    r"\b(?:ConnectionResetError|BrokenPipeError|ConnectionAbortedError)\b", re.I
+)
 _PRIMARY_ELIGIBLE_OUTCOMES = frozenset({FaultOutcome.TERMINAL.value, FaultOutcome.UNRESOLVED.value})
 _ITERATION_VALUE_RE = re.compile(r"\biteration\s+(?P<iteration>\d+)\b", re.I)
 _CONFIG_PATH_RE = re.compile(
@@ -489,6 +502,7 @@ class _RegistryObservation:
     node: str | None
     gpu: str | None
     teardown_exception: bool
+    downstream_of_hardware_fault: bool
     retry_lifecycle: RetryLifecycle | None
 
     @property
@@ -497,7 +511,9 @@ class _RegistryObservation:
 
     @property
     def role(self) -> str:
-        return RegistryRole.CASCADE_CANDIDATE.value if self.teardown_exception else self.row.role
+        if self.teardown_exception or self.downstream_of_hardware_fault:
+            return RegistryRole.CASCADE_CANDIDATE.value
+        return self.row.role
 
     @property
     def failure_class(self) -> str:
@@ -592,6 +608,7 @@ class L0ObservationAccumulator(Sequence[LogLine]):
         self.terminal_lines: list[int] = []
         self.registry_rows_by_line: dict[int, tuple[SignatureRegistryRow, ...]] = {}
         self.teardown_exception_lines: set[int] = set()
+        self.hardware_fault_lines: set[int] = set()
         self.diagnostic_occurrence_seeds: list[_OccurrenceSeed] = []
         self.high_signal_lines: list[int] = []
         self.episode_event_lines: dict[str, list[int]] = {
@@ -760,6 +777,8 @@ class L0ObservationAccumulator(Sequence[LogLine]):
             )
             if rows:
                 self.registry_rows_by_line[item.line] = rows
+                if any(row.registry_id in _HARDWARE_FAULT_REGISTRY_IDS for row in rows):
+                    self.hardware_fault_lines.add(item.line)
             if _contains_any(signal_lowered, _HIGH_SIGNAL_TRIGGER_TERMS) and (
                 _HIGH_SIGNAL_RE.search(signal_text) or _BARE_PROCESS_KILLED_RE.search(text)
             ):
@@ -1005,6 +1024,14 @@ def _detect_evidence(
     rdma_port_lifecycle_events = _collect_rdma_port_lifecycle_events(lines)
     rdma_port_lifecycle_seeds = _rdma_port_lifecycle_occurrence_seeds(rdma_port_lifecycle_events)
     high_signal_lines = _collect_high_signal_lines(lines)
+    # Review on #549: decided once, above everything that reads either view.
+    # The demotion is undone in the matches, the occurrence groups and the
+    # episode hint together, so none of them describes the reset differently
+    # from the others.
+    hardware_fault_can_be_primary = _hardware_fault_can_be_primary(registry_matches)
+    registry_observations = _restore_wake_observations(
+        registry_observations, hardware_fault_can_be_primary=hardware_fault_can_be_primary
+    )
     occurrence_groups = tuple(
         _build_occurrence_groups(
             registry_observations,
@@ -1018,6 +1045,7 @@ def _detect_evidence(
     distributed_failure_incidents = tuple(
         _build_distributed_failure_incidents(lines, progress, registry_observations)
     )
+    registry_matches = list(_restore_wake_without_a_fault_to_blame(registry_matches))
     primary = _select_primary_candidate(registry_matches)
     preliminary_failure_episodes = tuple(
         _build_failure_episodes(
@@ -1936,6 +1964,12 @@ def _collect_registry_observations(
         )
         if teardown_exception:
             rows = [row for row in rows if row.registry_id == "observed_exception"]
+        downstream_of_hardware_fault = bool(
+            not teardown_exception
+            and any(row.registry_id == _GENERIC_OBSERVED_REGISTRY_ID for row in rows)
+            and _TRANSPORT_WAKE_EXCEPTION_RE.search(item.text)
+            and _exception_shares_cycle_with_hardware_fault(lines, item.line)
+        )
         rank = extract_rank(item.text)
         node = extract_node(item.text)
         gpu = extract_gpu(item.text)
@@ -1967,6 +2001,7 @@ def _collect_registry_observations(
                         else (
                             CausalRole.CASCADE.value
                             if row.role == RegistryRole.CASCADE_CANDIDATE.value
+                            or downstream_of_hardware_fault
                             else CausalRole.UNKNOWN.value
                         )
                     ),
@@ -1975,6 +2010,7 @@ def _collect_registry_observations(
                     node=node,
                     gpu=gpu,
                     teardown_exception=teardown_exception,
+                    downstream_of_hardware_fault=downstream_of_hardware_fault,
                     retry_lifecycle=retry_lifecycle,
                 )
             )
@@ -2376,6 +2412,35 @@ def _observed_failure_iteration(text: str) -> int | None:
     return extract_failure_iteration(text)
 
 
+def _exception_shares_cycle_with_hardware_fault(lines: Sequence[LogLine], line_no: int) -> bool:
+    """Whether a fault the hardware reported was already logged above ``line_no``.
+
+    A rank cannot keep talking to a GPU or a link that has gone away, so a
+    reset in the same cycle is the same failure seen from the other end. Left
+    as a root candidate it competes with the fault that caused it, and which
+    of the two is reported then turns on a model's choice rather than on the
+    log: the same cycle came back as an accelerator fault on one run and a
+    lost dataloader worker on the next.
+
+    Anywhere in the cycle, not only above the reset. Ranks write into one file
+    as they go, so line order is sequence only within a rank - in the log this
+    was found on, the resets sit nine thousand lines above the CUDA error they
+    followed. The direction is not in doubt either way: a peer closing a
+    socket cannot produce an uncorrectable NVLink error, and the reverse is
+    routine.
+    """
+
+    if isinstance(lines, L0ObservationAccumulator):
+        return bool(lines.hardware_fault_lines)
+    if line_no < 1 or line_no > len(lines):
+        return False
+    for other in lines:
+        rows = match_registry(other.text)
+        if any(row.registry_id in _HARDWARE_FAULT_REGISTRY_IDS for row in rows):
+            return True
+    return False
+
+
 def _exception_is_teardown(lines: Sequence[LogLine], line_no: int) -> bool:
     if isinstance(lines, L0ObservationAccumulator):
         return line_no in lines.teardown_exception_lines
@@ -2506,6 +2571,82 @@ def _classification_for(match: _RegistryObservation | _OccurrenceSeed) -> str:
     if match.causal_role in {CausalRole.CASCADE.value, CausalRole.TEARDOWN.value}:
         return "cascade"
     return "error"
+
+
+def _hardware_fault_can_be_primary(matches: Sequence[FailureEvidence]) -> bool:
+    return any(
+        match.registry_id in _HARDWARE_FAULT_REGISTRY_IDS
+        and match.causal_role not in {CausalRole.CASCADE.value, CausalRole.TEARDOWN.value}
+        and match.fault_outcome in _PRIMARY_ELIGIBLE_OUTCOMES
+        and not retry_lifecycle_blocks_primary(match.retry_lifecycle)
+        for match in matches
+    )
+
+
+def _is_demoted_transport_wake(registry_id: str, causal_role: str, signature: str | None) -> bool:
+    """The reset this demotion moves, in the one shape both views share."""
+
+    return (
+        registry_id == _GENERIC_OBSERVED_REGISTRY_ID
+        and causal_role == CausalRole.CASCADE.value
+        and bool(_TRANSPORT_WAKE_EXCEPTION_RE.search(signature or ""))
+    )
+
+
+def _restore_wake_observations(
+    observations: Sequence["_RegistryObservation"],
+    *,
+    hardware_fault_can_be_primary: bool,
+) -> tuple["_RegistryObservation", ...]:
+    """The same undemotion, applied to the view the occurrence groups are built from.
+
+    Review on #549: restoring only ``registry_matches`` left the groups still
+    calling the reset a cascade, so the model was handed a root candidate and
+    a group contradicting it. The two are built from different collections,
+    so the decision has to reach both.
+    """
+
+    if hardware_fault_can_be_primary:
+        return tuple(observations)
+    return tuple(
+        (
+            replace(observation, causal_role=CausalRole.UNKNOWN.value)
+            if _is_demoted_transport_wake(
+                observation.registry_id, observation.causal_role, observation.signature
+            )
+            else observation
+        )
+        for observation in observations
+    )
+
+
+def _restore_wake_without_a_fault_to_blame(
+    matches: Sequence[FailureEvidence],
+) -> tuple[FailureEvidence, ...]:
+    """Undo the cascade demotion when the fault cannot take the vacated slot.
+
+    A reset is only a cascade *of* something. Where the hardware fault is not
+    itself eligible to be the root - it fell outside the window, or carries no
+    terminal outcome - demoting the reset leaves the cycle with no root at all,
+    and "insufficient evidence to identify a primary failure" is a worse answer
+    than naming the surface that was actually seen. Measured: on two cycles of
+    one production job the demotion alone emptied the slot.
+    """
+
+    if _hardware_fault_can_be_primary(matches):
+        return tuple(matches)
+    return tuple(
+        (
+            replace(
+                match,
+                role=RegistryRole.ROOT_CANDIDATE.value,
+                causal_role=CausalRole.UNKNOWN.value,
+            )
+            if _is_demoted_transport_wake(match.registry_id, match.causal_role, match.signature)
+            else match
+        )
+        for match in matches
+    )
 
 
 def _select_primary_candidate(
@@ -2778,6 +2919,11 @@ def _build_failure_episodes(
     if not high_signal_lines:
         return []
 
+    # Review on #549: the episode machinery picks the primary after the
+    # registry has, and wins. Demoting the reset here while the registry had
+    # already restored it left the restored reset ineligible, and any later
+    # exception from another rank took the slot instead.
+    hardware_fault_eligible = _hardware_fault_can_be_primary(matches)
     text_by_line = _line_text_map(lines, high_signal_lines)
     latest_progress = _last_progress_marker(progress)
     min_line = (latest_progress.line if latest_progress else 0) + 1
@@ -2859,6 +3005,7 @@ def _build_failure_episodes(
                     lines,
                     start_line,
                     terminal_line,
+                    hardware_fault_can_be_primary=hardware_fault_eligible,
                 ),
                 exception_rank=extract_rank(terminal_text or text_by_line.get(start_line, "")),
                 exception_node=extract_node(terminal_text or text_by_line.get(start_line, "")),
@@ -4203,11 +4350,26 @@ def _traceback_causal_role_hint(
     lines: Sequence[LogLine],
     start_line: int,
     terminal_line: int | None,
+    *,
+    hardware_fault_can_be_primary: bool = True,
 ) -> str:
     if terminal_line is None:
         return CausalRole.UNKNOWN.value
     if terminal_line >= start_line and _exception_is_teardown(lines, terminal_line):
         return CausalRole.TEARDOWN.value
+    # The episode machinery picks the primary after the registry has, and wins,
+    # so demoting the observation alone left the reset episode eligible and it
+    # still outranked the hardware fault that explains it.
+    terminal_text = lines[terminal_line - 1].text if 1 <= terminal_line <= len(lines) else ""
+    if (
+        hardware_fault_can_be_primary
+        and _TRANSPORT_WAKE_EXCEPTION_RE.search(terminal_text)
+        and _exception_shares_cycle_with_hardware_fault(lines, terminal_line)
+    ):
+        # Only a cascade where the fault can take the slot it vacates. A
+        # fault outside the window, or without a terminal outcome, is not
+        # something the reset can be a cascade of.
+        return CausalRole.CASCADE.value
     return CausalRole.UNKNOWN.value
 
 
