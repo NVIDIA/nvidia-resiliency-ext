@@ -175,6 +175,19 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.CAUSE_CONFIRMATION.value,
     ),
     SignatureRegistryRow(
+        # torchelastic's report of the worker whose death ended the cycle. On
+        # an in-job restart it is the only record of the cause anywhere: slurm
+        # never sees one, so the batch output is silent, and the application
+        # log holds only the surviving ranks noticing the store vanish. A
+        # negative code is the signal that killed the process.
+        registry_id="worker_exited_on_signal",
+        pattern=re.compile(
+            r"failed \(exitcode: -\d+\) local_rank:|a worker exited with -\d+",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         # The rank monitor's own record of ending a cycle: ranks reported a
         # named section past its timeout and the monitor then signalled them.
         # It is a root candidate for the same reason the scheduler's
@@ -361,6 +374,8 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
 )
 
 _REGISTRY_TRIGGER_TERMS = (
+    "exitcode",
+    "worker exited",
     "over its timeout",
     "rank monitor",
     "rank-monitor",
@@ -459,6 +474,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "node_health_check_failed": ("unhealthynodeexception",),
     "host_oom_task_killed": ("out of memory",),
     "nvrx_section_timeout_kill": ("over its timeout", "rank monitor", "rank-monitor"),
+    "worker_exited_on_signal": ("exitcode", "local_rank", "worker exited"),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",

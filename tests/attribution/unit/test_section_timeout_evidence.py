@@ -373,3 +373,59 @@ def test_the_appended_evidence_is_a_named_root_candidate(experiment):
     assert row.pattern.search(tally), "the tally the probe appends must match its own row"
     assert row.pattern.search("Rank monitor sent SIGCONT then SIGKILL to the rank")
     assert not row.pattern.search("[node-a:0] iteration 170580/200000 | loss 1.2")
+
+
+def test_the_worker_exit_report_is_read_and_placed_in_its_cycle(experiment):
+    """An in-job restart leaves its only trace here.
+
+    Slurm never sees one - the job runs on, so the batch output says nothing -
+    and the application log holds only the surviving ranks noticing the store
+    vanish. The exit code is what names the cause, and the launcher labels the
+    failure of application-log cycle N as ``Cycle: N+1``.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 4 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -9) local_rank: 0 (pid: 4050528) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    assert evidence is not None, "cycle 3's failure is the launcher's 'Cycle: 4'"
+    assert "exitcode: -9" in evidence.lines[0].text
+    assert "a worker exited with -9" in evidence.lines[-1].text
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "worker_exited_on_signal")
+    assert row.role == RegistryRole.ROOT_CANDIDATE.value
+    assert row.pattern.search(evidence.lines[0].text)
+
+
+def test_another_cycles_worker_exit_is_not_ours(experiment):
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 9 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -9) local_rank: 0 (pid: 4050528) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    assert nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)) is None
