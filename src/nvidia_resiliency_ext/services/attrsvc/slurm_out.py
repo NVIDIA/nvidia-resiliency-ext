@@ -76,6 +76,12 @@ class BatchOutput:
             return None
 
 
+#: How far above ``logs/`` to look for ``slurm_out/``. A run may keep its
+#: application logs a level or two inside the experiment - ``benchmark/logs``,
+#: say - while slurm keeps writing to the experiment root.
+MAX_OUTPUT_DIR_DEPTH = 3
+
+
 def output_dir(log_path: str) -> str:
     """Where slurm writes batch output for a run whose app log is ``log_path``.
 
@@ -83,10 +89,27 @@ def output_dir(log_path: str) -> str:
     ``slurm_out/``. That is a convention rather than a guarantee, which is why
     a miss falls through to ordinary analysis rather than being treated as an
     answer.
+
+    The two are not always siblings, though: a run that files its logs under
+    ``<experiment>/benchmark/logs`` still has slurm writing to
+    ``<experiment>/slurm_out``. Assuming exactly one level between them read a
+    cancelled cycle as having no scheduler evidence at all, so the search
+    walks up until it finds a ``slurm_out`` that exists, and falls back to the
+    conventional place when none does.
     """
 
     logs_dir = os.path.dirname(os.path.abspath(log_path))
-    return os.path.join(os.path.dirname(logs_dir), "slurm_out")
+    conventional = os.path.join(os.path.dirname(logs_dir), "slurm_out")
+    candidate = logs_dir
+    for _ in range(MAX_OUTPUT_DIR_DEPTH):
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        found = os.path.join(parent, "slurm_out")
+        if os.path.isdir(found):
+            return found
+        candidate = parent
+    return conventional
 
 
 def batch_output_names(
