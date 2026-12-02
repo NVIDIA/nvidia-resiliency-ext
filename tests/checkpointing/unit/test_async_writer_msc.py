@@ -14,6 +14,7 @@
 # limitations under the License.
 import filecmp
 
+import pytest
 import torch
 from torch.distributed.checkpoint import (
     DefaultLoadPlanner,
