@@ -147,10 +147,16 @@ def _sibling_evidence_factory(
     def section_timeout_probe(log_path: str) -> host_oom.SiblingEvidence | None:
         return nvrx_launcher.probe(log_path, allowed_root=allowed_root)
 
-    logger.info("Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout)")
+    def worker_exit_probe(log_path: str) -> host_oom.SiblingEvidence | None:
+        return nvrx_launcher.worker_exit_evidence(log_path, allowed_root=allowed_root)
+
+    logger.info(
+        "Sibling evidence: enabled (host OOM, scheduler cancellation, section timeout,"
+        " worker exit)"
+    )
     return sibling_evidence_log_source_factory(
         build_log_source_factory(restart_config),
-        (host_oom_probe, cancellation_probe, section_timeout_probe),
+        (host_oom_probe, cancellation_probe, section_timeout_probe, worker_exit_probe),
     )
 
 
