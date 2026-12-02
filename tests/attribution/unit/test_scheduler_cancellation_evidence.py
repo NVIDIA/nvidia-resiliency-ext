@@ -329,21 +329,34 @@ def test_the_array_wording_is_recognised(experiment):
 
 
 def test_category_41_defers_to_the_categories_that_outrank_it():
-    """Of nine real cat-41 alerts, none was a lost dataloader worker.
+    """Every cat-41 alert ever sent was re-analysed: 11 of 15 were something else.
 
-    Five were scheduler cancellations, two were accelerator faults earlier in
-    the same log, one was a node health-check failure, one was unexplained.
-    Both surfaces that are visible in the evidence now say so in the text.
+    Nine were scheduler cancellations, three were accelerator faults, and two
+    were genuine. So the category stays, but only as the last thing to reach
+    for, and it names the records that outrank it rather than arguing with
+    each category in turn.
     """
 
     from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
 
     description = category_by_id(41).description
 
-    assert "is cat 1, and the EOF is teardown" in description
-    assert "That is cat 7, and the IPC reset is teardown" in description
-    # The exception type alone must not route a software fault to hardware.
-    assert "A bare c10::AcceleratorError is not enough" in description
-    assert "cat 30" in description
-    # Cat 7 is the one being deferred to, and it still describes the fault.
-    assert "peer-access failure" in category_by_id(7).description
+    assert description.startswith("Last resort")
+    for outranking in (
+        "cancellation marker",
+        "oom_kill record",
+        "refused as unhealthy",
+        "section timeout",
+        "rank-monitor kill",
+        "worker exit code",
+    ):
+        assert outranking in description, outranking
+    # It yields to the vaguer answer rather than claiming a mechanism it cannot show.
+    assert "prefer cat 3" in description
+
+    # The rule that keeps a software fault out of the hardware category lives
+    # with the hardware category, which is what it is about.
+    hardware = category_by_id(7).description
+    assert "A bare c10::AcceleratorError is not enough" in hardware
+    assert "cat 30" in hardware
+    assert "peer-access failure" in hardware

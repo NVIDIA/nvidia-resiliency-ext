@@ -59,12 +59,18 @@ def test_it_defers_to_a_visible_worker_io_failure():
         assert signal in description
 
 
-def test_it_claims_more_than_the_off_file_answer_without_denying_it():
-    """cat 3 is not wrong here, only less specific."""
+def test_it_yields_to_the_off_file_answer_when_the_stack_is_not_the_failure():
+    """cat 3 claims less, and less is right unless this stack is what failed.
+
+    This category used to claim more than cat 3 on the grounds that it also
+    named a mechanism. Of the fifteen cycles ever labelled here, eleven were
+    something an external record named outright, so naming a mechanism is
+    worth nothing when it is the wrong one.
+    """
     description = _category(41).description
 
-    assert "cat 3" in description
-    assert "both are true" in description
+    assert "prefer cat 3" in description
+    assert "claims less" in description
 
 
 def test_the_description_carries_no_policy_reasoning():
