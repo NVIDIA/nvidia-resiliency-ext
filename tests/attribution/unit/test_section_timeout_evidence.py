@@ -344,3 +344,145 @@ def test_a_stop_in_the_same_second_as_the_next_cycles_warning_is_not_ours(experi
 
     tally = nvrx_launcher.section_timeout_evidence(cycle).lines[-1].text
     assert "recorded 0 rank-monitor stops" in tally
+
+
+def test_the_appended_evidence_is_a_named_root_candidate(experiment):
+    """L0 must recognise this evidence, not read it as unnamed text.
+
+    The three other probes each landed a registry row; this one did not, so a
+    cycle whose own log holds nothing but downstream peer-loss was reported
+    with no identified primary at all, beside a category L1 was confident
+    about. The row is a root candidate for the same reason the scheduler's
+    cancellation marker is: when something outside the ranks stops them, the
+    application log holds only the teardown that followed.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    body = [_warning(3, rank) for rank in range(64)] + [_kill(rank) for rank in range(64)]
+    path.write_text("\n".join(body) + "\n")
+    tally = nvrx_launcher.section_timeout_evidence(_cycle_log(logs, 3)).lines[-1].text
+
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "nvrx_section_timeout_kill")
+    assert row.role == RegistryRole.ROOT_CANDIDATE.value
+    assert row.pattern.search(tally), "the tally the probe appends must match its own row"
+    assert row.pattern.search("Rank monitor sent SIGCONT then SIGKILL to the rank")
+    assert not row.pattern.search("[node-a:0] iteration 170580/200000 | loss 1.2")
+
+
+def test_the_worker_exit_report_is_read_and_placed_in_its_cycle(experiment):
+    """An in-job restart leaves its only trace here.
+
+    Slurm never sees one - the job runs on, so the batch output says nothing -
+    and the application log holds only the surviving ranks noticing the store
+    vanish. The exit code is what names the cause, and the launcher labels the
+    failure of application-log cycle N as ``Cycle: N+1``.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 4 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -9) local_rank: 0 (pid: 4050528) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    assert evidence is not None, "cycle 3's failure is the launcher's 'Cycle: 4'"
+    assert "exitcode: -9" in evidence.lines[0].text
+    tally = evidence.lines[-1].text
+    assert "a worker exited with -9" in tally
+    # the code alone is ambiguous; what it means is the useful part
+    assert "SIGKILL" in tally and "outside" in tally
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "worker_exited_on_signal")
+    assert row.role == RegistryRole.ROOT_CANDIDATE.value
+    assert row.pattern.search(evidence.lines[0].text)
+
+
+def test_another_cycles_worker_exit_is_not_ours(experiment):
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 9 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -9) local_rank: 0 (pid: 4050528) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    assert nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)) is None
+
+
+def test_a_self_abort_is_not_reported_as_an_outside_kill(experiment):
+    """-6 is the process ending itself, and its reason is in the application log.
+
+    Spelling every negative code as "killed" sent a cycle whose own log held an
+    uncorrectable NVLink error to the off-file category three times out of
+    three, instead of to the hardware one.
+    """
+
+    _, logs, nvrx = experiment
+    path = nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log"
+    path.write_text(
+        "\n".join(
+            [
+                "2026-11-22 16:07:00,100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+                "profiling.py:96   - Cycle: 4 Event: failure_detected Node: node-a Rank: 1",
+                "E1122 16:07:00.120000 1 torch/distributed/elastic/multiprocessing/api.py:1002] "
+                "failed (exitcode: -6) local_rank: 3 (pid: 24608) of binary: numactl",
+            ]
+        )
+        + "\n"
+    )
+
+    tally = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)).lines[-1].text
+
+    assert "SIGABRT" in tally
+    assert "aborting itself" in tally
+    assert "outside" not in tally, "a self-abort must not read as an external kill"
+
+
+def test_a_self_abort_confirms_a_cause_rather_than_being_one():
+    """-6 cannot be the root; the reason it aborted is in the log above it.
+
+    As a root candidate it outranked an uncorrectable NVLink error in the same
+    cycle three runs out of three, sending the verdict to the off-file
+    category instead of the hardware one.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    rows = {row.registry_id: row for row in MVP_SIGNATURES}
+    killed, aborted = rows["worker_exited_on_signal"], rows["worker_self_aborted"]
+
+    assert killed.role == RegistryRole.ROOT_CANDIDATE.value
+    assert aborted.role == RegistryRole.CAUSE_CONFIRMATION.value
+
+    outside = "failed (exitcode: -9) local_rank: 0 (pid: 1) of binary: numactl"
+    self_abort = "failed (exitcode: -6) local_rank: 3 (pid: 2) of binary: numactl"
+    assert killed.pattern.search(outside) and not aborted.pattern.search(outside)
+    assert aborted.pattern.search(self_abort) and not killed.pattern.search(self_abort)
