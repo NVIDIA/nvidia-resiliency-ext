@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
+from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
     AppendedLineStore,
     LogSnapshot,
@@ -168,7 +169,12 @@ def _instant(stamp: object) -> float | None:
     return parsed.timestamp()
 
 
-def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]]:
+def _recorded_spans(
+    log_path: str,
+    job_id: str,
+    *,
+    allowed_root: str | None = None,
+) -> dict[int, tuple[float, float]]:
     """Every cycle of this job the launcher recorded bounds for.
 
     A cycle can be recorded more than once, because an attempt that fails
@@ -177,6 +183,12 @@ def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]
     """
 
     directory = _cycle_info_dir(log_path, job_id)
+    # A symlinked cycle_infos, or a symlinked record inside it, would
+    # otherwise let a permitted log decide the analysis from dates read
+    # outside the root the request was confined to.
+    if allowed_root and not path_is_under_allowed_root(directory, allowed_root):
+        logger.debug("cycle info directory outside the allowed root: %s", directory)
+        return {}
     try:
         names = os.listdir(directory)
     except OSError:
@@ -188,6 +200,8 @@ def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]
         if match is None or match.group("job") != job_id:
             continue
         path = os.path.join(directory, name)
+        if allowed_root and not path_is_under_allowed_root(path, allowed_root):
+            continue
         # A named pipe here reports size zero and then blocks in the read
         # until something writes to it. These run during preparation, so a
         # block holds the analysis for as long as the pipe stays empty.
@@ -209,7 +223,7 @@ def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]
     return spans
 
 
-def cycle_claim(log_path: str) -> CycleClaim | None:
+def cycle_claim(log_path: str, *, allowed_root: str | None = None) -> CycleClaim | None:
     """The bounds the launcher recorded for this cycle.
 
     The launcher writes the cycle's start and end beside its logs, so nothing
@@ -222,7 +236,7 @@ def cycle_claim(log_path: str) -> CycleClaim | None:
     cycle_id = cycle_number(log_path)
     if job_id is None or cycle_id is None:
         return None
-    spans = _recorded_spans(log_path, job_id)
+    spans = _recorded_spans(log_path, job_id, allowed_root=allowed_root)
     mine = spans.get(cycle_id)
     if mine is None:
         return None

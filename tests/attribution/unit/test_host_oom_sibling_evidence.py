@@ -302,6 +302,36 @@ def test_a_log_outside_the_allowed_root_is_not_read(experiment):
     assert host_oom.host_oom_evidence(cycle, allowed_root="/nonexistent") is None
 
 
+def test_the_launchers_record_is_read_only_inside_the_allowed_root(experiment):
+    """The bounds decide which evidence counts, so they are confined too.
+
+    A symlinked cycle_infos would otherwise let a permitted log pick up dates
+    from outside the root the request was confined to, and those dates choose
+    which records are used.
+    """
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    elsewhere = base.parent / "elsewhere"
+    (base / "nvrx").rename(elsewhere)
+    (base / "nvrx").symlink_to(elsewhere)
+
+    assert host_oom.host_oom_evidence(cycle) is not None
+    assert host_oom.host_oom_evidence(cycle, allowed_root=str(base)) is None
+
+
+def test_a_named_pipe_among_the_launchers_records_is_skipped(experiment):
+    """Reading one would block preparation until something wrote to it."""
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    os.mkfifo(logs.parent / "nvrx" / JOB / "cycle_infos" / f"cycle_info.{JOB}.0.9")
+
+    assert host_oom.host_oom_evidence(cycle) is not None
+
+
 def test_many_killed_tasks_are_capped_and_the_remainder_reported(experiment):
     _, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)

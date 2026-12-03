@@ -72,7 +72,7 @@ def host_oom_evidence(
     job_id = cycle_job_id(log_path)
     if job_id is None:
         return None
-    claim = cycle_claim(log_path)
+    claim = cycle_claim(log_path, allowed_root=allowed_root)
     if claim is None:
         return None
 
