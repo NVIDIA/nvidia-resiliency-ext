@@ -37,6 +37,7 @@ _OUTPUT_NAME_RE_TEMPLATE = r"^slurm-{job}(?:_(?P<task>\d+))?\.out$"
 #: exact, because both are the same clock.
 _STAMP_RE = re.compile(
     r"\[(?P<mon>[A-Z][a-z]{2}) +(?P<day>\d{1,2}) (?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+    r"(?:\.(?P<fraction>\d{1,6}))?"
 )
 
 _MONTHS = {
@@ -66,6 +67,7 @@ def _stamp_seconds(line: str) -> float | None:
     month = _MONTHS.get(match.group("mon"))
     if month is None:
         return None
+    fraction = match.group("fraction") or ""
     try:
         return datetime.datetime(
             2001,
@@ -74,6 +76,9 @@ def _stamp_seconds(line: str) -> float | None:
             int(match.group("hour")),
             int(match.group("minute")),
             int(match.group("second")),
+            # Kept rather than truncated, so that the gap between two stamps
+            # is the gap and not the gap rounded to a second.
+            int(fraction.ljust(6, "0")) if fraction else 0,
             tzinfo=datetime.timezone.utc,
         ).timestamp()
     except ValueError:

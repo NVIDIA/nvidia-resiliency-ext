@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import os
 import time
 
@@ -43,8 +44,10 @@ KILL_TO_CLOSE = 0.236
 def _stamp(local: float) -> str:
     """How slurmstepd stamps a line: the node's clock, no year, no offset."""
 
+    whole = math.floor(local)
+    micros = int(round((local - whole) * 1_000_000))
     return time.strftime(
-        "[%b %d %H:%M:%S.421225 293017 slurmstepd   0xfffff7ffaf20]", time.gmtime(local)
+        f"[%b %d %H:%M:%S.{micros:06d} 293017 slurmstepd   0xfffff7ffaf20]", time.gmtime(whole)
     )
 
 
@@ -57,7 +60,7 @@ def _oom_kill_line(local: float) -> str:
 
 # Shapes taken from real batch output; every node name and id here is invented.
 OOM_KILL_LINE = _oom_kill_line(
-    datetime.datetime(2026, 9, 15, 18, 19, 12, tzinfo=datetime.timezone.utc).timestamp()
+    datetime.datetime(2026, 9, 15, 18, 19, 12, 421225, tzinfo=datetime.timezone.utc).timestamp()
 )
 SRUN_OOM_LINE = "srun: error: node0001-T09: task 7: Out Of Memory"
 
@@ -459,6 +462,25 @@ def test_the_kill_is_placed_by_its_own_stamp_not_by_the_file_ending(experiment):
 
     assert host_oom.host_oom_evidence(killed) is not None
     assert host_oom.host_oom_evidence(later) is None
+
+
+def test_the_distance_back_from_the_file_ending_is_kept_whole(experiment):
+    """The stamps carry microseconds, and they are kept.
+
+    The distance between two lines inside one file is exact; the only
+    approximation left in placing a record is the flush lag between the
+    file's last line and its mtime.
+    """
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    path = _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100, kill_to_close=1.75)
+    output = next(
+        out for out in slurm_out_reader.read_batch_outputs(cycle, JOB) if out.path == path
+    )
+    kill = next(text for _, text in host_oom._matching_lines(output.text) if "oom_kill" in text)
+
+    assert output.instant_of(kill) == pytest.approx(output.closed_at - 1.75, abs=1e-4)
 
 
 @pytest.mark.parametrize("reader_zone", ["UTC", "America/Los_Angeles", "Asia/Tokyo"])
