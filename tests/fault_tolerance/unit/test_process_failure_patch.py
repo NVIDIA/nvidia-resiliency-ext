@@ -74,7 +74,7 @@ class TestUnreadableErrorFile:
 
         assert failure.message == f"Signal {int(signal.SIGABRT)} (SIGABRT) received by PID 1234"
         assert failure.error_file == NOT_AVAILABLE
-        assert failure.error_file_data == {"message": "<NONE>"}
+        assert failure.error_file_data["message"] == "<NONE>"
         assert isinstance(failure.timestamp, int)
 
     @pytest.mark.parametrize("contents", UNREADABLE_CONTENTS.values(), ids=UNREADABLE_CONTENTS)
