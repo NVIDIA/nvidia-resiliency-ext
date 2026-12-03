@@ -22,6 +22,8 @@ already describes the case fires, and the retry policy applies as written.
 
 from __future__ import annotations
 
+import datetime
+import json
 import logging
 import os
 import re
@@ -43,8 +45,21 @@ logger = logging.getLogger(__name__)
 _CYCLE_LOG_RE = re.compile(r"^(?P<stem>.+_(?P<job>\d{4,})_date_.+)_cycle(?P<cycle>\d+)\.log$")
 
 #: A record further than this from every cycle of the job belongs to none of
-#: them, and guessing is worse than missing it.
+#: them, and guessing is worse than missing it. Only used when the launcher
+#: did not record the cycle's own bounds, where the ending has to be inferred
+#: from when the log stopped being written and the margin has to cover the
+#: distance between the two.
 MAX_CYCLE_SPAN_SECONDS = 3600.0
+
+#: How far outside a recorded cycle a record can still belong to it. The
+#: scheduler writes its kill as the step dies, which is seconds either side of
+#: the moment the launcher closes the cycle, not an hour.
+RECORDED_CYCLE_SLACK_SECONDS = 120.0
+
+#: ``cycle_info.<job>.<attempt>.<cycle>``, written by the launcher beside its
+#: logs. It carries what this module otherwise has to infer: when the cycle
+#: began and ended, as UTC instants rather than a local-time file stamp.
+_CYCLE_INFO_RE = re.compile(r"^cycle_info\.(?P<job>\d+)\.(?P<attempt>\d+)\.(?P<cycle>\d+)$")
 
 
 def cycle_job_id(log_path: str) -> str | None:
@@ -79,21 +94,117 @@ class CycleClaim:
     was corrected against - and fixed windows around each of them overlap.
     """
 
-    #: When this cycle's log stopped being written.
+    #: When this cycle's log stopped being written, or the end the launcher
+    #: recorded for it when there is one.
     end: float
     #: When every cycle of this job stopped, including this one.
     cycle_ends: tuple[float, ...]
+    #: When the launcher recorded this cycle starting, when it recorded one.
+    #: Present only for ``recorded`` claims.
+    start: float | None = None
+
+    @property
+    def recorded(self) -> bool:
+        """Whether the launcher's own bounds are being used."""
+
+        return self.start is not None
 
     def claims(self, when: float) -> bool:
-        if when is None or abs(when - self.end) > MAX_CYCLE_SPAN_SECONDS:
+        if when is None:
+            return False
+        if self.start is not None:
+            # The bounds are the launcher's own, so membership is a question
+            # rather than a guess: inside them, or close enough outside that
+            # the scheduler wrote it as the same ending.
+            return (
+                self.start - RECORDED_CYCLE_SLACK_SECONDS
+                <= when
+                <= self.end + RECORDED_CYCLE_SLACK_SECONDS
+            )
+        if abs(when - self.end) > MAX_CYCLE_SPAN_SECONDS:
             return False
         # Ties go to the earlier cycle, so exactly one cycle claims a record.
         nearest = min(self.cycle_ends, key=lambda end: (abs(when - end), end))
         return nearest == self.end
 
 
+def _cycle_info_dir(log_path: str, job_id: str) -> str:
+    """Where the launcher records what it did, beside the logs it wrote."""
+
+    logs_dir = os.path.dirname(os.path.abspath(log_path))
+    return os.path.join(os.path.dirname(logs_dir), "nvrx", job_id, "cycle_infos")
+
+
+def _instant(stamp: object) -> float | None:
+    """An ISO-8601 instant as an epoch, or ``None``.
+
+    These carry an explicit offset, which is the point of preferring them: a
+    stamp read from a file name or a log line does not, and reading one in the
+    reader's own timezone is how a container two hours from the cluster
+    decided a cycle's evidence belonged to no cycle at all.
+    """
+
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(stamp.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def recorded_cycle_claim(log_path: str) -> CycleClaim | None:
+    """The bounds the launcher recorded for this cycle, when it recorded them.
+
+    Reviewed into existence: the launcher already writes the cycle's start and
+    end, so inferring them from when a file was last written was guessing at
+    something already known.
+    """
+
+    job_id = cycle_job_id(log_path)
+    cycle_id = cycle_number(log_path)
+    if job_id is None or cycle_id is None:
+        return None
+    directory = _cycle_info_dir(log_path, job_id)
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return None
+
+    ends: list[float] = []
+    mine: tuple[float, float] | None = None
+    for name in names:
+        match = _CYCLE_INFO_RE.match(name)
+        if match is None or match.group("job") != job_id:
+            continue
+        try:
+            with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        start = _instant(payload.get("cycle_start_time"))
+        end = _instant(payload.get("cycle_end_time"))
+        if end is None:
+            continue
+        ends.append(end)
+        if int(match.group("cycle")) == cycle_id and start is not None:
+            # A cycle can be retried, so take the attempt that ran longest
+            # rather than whichever file the directory listed first.
+            if mine is None or (end - start) > (mine[1] - mine[0]):
+                mine = (start, end)
+    if mine is None:
+        return None
+    return CycleClaim(end=mine[1], cycle_ends=tuple(sorted(ends)), start=mine[0])
+
+
 def cycle_claim(log_path: str) -> CycleClaim | None:
     """What this cycle's log can claim from the files beside it."""
+
+    recorded = recorded_cycle_claim(log_path)
+    if recorded is not None:
+        return recorded
 
     try:
         end = os.path.getmtime(log_path)
