@@ -12,6 +12,7 @@ so that a probe is only the pattern it looks for.
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import re
@@ -20,12 +21,63 @@ from typing import Iterator
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 
+from .sibling_evidence import experiment_sibling_dir
+
 logger = logging.getLogger(__name__)
 
 #: ``slurm-<job>_<task>.out``, anchored on both sides: a prefix match would
 #: let job 70 vote on job 7, and one directory holds every job in the
 #: experiment.
 _OUTPUT_NAME_RE_TEMPLATE = r"^slurm-{job}(?:_(?P<task>\d+))?\.out$"
+
+
+#: slurmstepd stamps its lines ``[Mon DD HH:MM:SS.ffffff <pid> ...``, in the
+#: node's own local time, with no year and no offset. Read as an absolute
+#: time it is worthless; read against another stamp from the same file it is
+#: exact, because both are the same clock.
+_STAMP_RE = re.compile(
+    r"\[(?P<mon>[A-Z][a-z]{2}) +(?P<day>\d{1,2}) (?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2})"
+)
+
+_MONTHS = {
+    month: number
+    for number, month in enumerate(
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        start=1,
+    )
+}
+
+#: A gap this far across is a batch output spanning a year boundary, where
+#: the year the stamps do not carry would have to be guessed. Such a record
+#: is left unplaced rather than placed on a guess.
+_MAX_STAMP_GAP_SECONDS = 180 * 86400
+
+
+def _stamp_seconds(line: str) -> float | None:
+    """A stepd stamp as a position on its own clock, in an arbitrary year.
+
+    Only differences between two of these mean anything. The year is fixed
+    rather than guessed, so that two stamps from one file stay comparable.
+    """
+
+    match = _STAMP_RE.search(line)
+    if match is None:
+        return None
+    month = _MONTHS.get(match.group("mon"))
+    if month is None:
+        return None
+    try:
+        return datetime.datetime(
+            2001,
+            month,
+            int(match.group("day")),
+            int(match.group("hour")),
+            int(match.group("minute")),
+            int(match.group("second")),
+            tzinfo=datetime.timezone.utc,
+        ).timestamp()
+    except ValueError:
+        return None
 
 
 #: Batch outputs for these runs are kilobytes. A larger one is skipped rather
@@ -52,13 +104,12 @@ class BatchOutput:
     def closed_at(self) -> float | None:
         """When this output was last written, or ``None``.
 
-        The modification time, not the closing marker inside the file. The
-        marker carries no UTC offset, and the cycle bounds it is compared
-        against are instants, so reading it in the reader's own timezone put
-        it hours from them: inside a container, which runs UTC, every record
-        belonged to no cycle at all. Slurm writes the marker and closes the
-        file in the same breath, so the two agree to the second on every run
-        checked.
+        The modification time, which is the only instant the file carries.
+        Every timestamp written inside it is the node's local clock with no
+        offset, so reading one as an absolute time read it in the reader's
+        own zone instead: inside a container, which runs UTC, that put every
+        record hours from the cycle it belonged to. Measured on real outputs
+        the stamps sat exactly 7 hours from the mtime, the cluster's offset.
 
         The cost is a tree whose files were copied without their timestamps.
         There the records fall outside the cycle and are dropped, which is the
@@ -71,11 +122,38 @@ class BatchOutput:
         except OSError:
             return None
 
+    def instant_of(self, line: str) -> float | None:
+        """When one line inside this output was written, or ``None``.
 
-#: How far above ``logs/`` to look for ``slurm_out/``. A run may keep its
-#: application logs a level or two inside the experiment - ``benchmark/logs``,
-#: say - while slurm keeps writing to the experiment root.
-MAX_OUTPUT_DIR_DEPTH = 3
+        The record being placed is not the last thing in the file. slurm
+        closes a batch output with the step cancellation, which reports on
+        the kill rather than being it, and can come long after. Placing an
+        OOM record by the file's own ending therefore places it late, by
+        however long the step took to be torn down.
+
+        So a line is placed by its own stamp, read as a distance back from
+        the end of the file: the gap between this line's stamp and the last
+        one in the file, subtracted from the moment the file was last
+        written. Both stamps are the same node's local clock, so the gap
+        between them is exact without knowing which clock that is - which is
+        the whole reason not to read either of them as an absolute time.
+        """
+
+        mine = _stamp_seconds(line)
+        if mine is None:
+            return None
+        last = None
+        for text in reversed(self.text.splitlines()):
+            last = _stamp_seconds(text)
+            if last is not None:
+                break
+        closed = self.closed_at
+        if last is None or closed is None:
+            return None
+        gap = last - mine
+        if abs(gap) > _MAX_STAMP_GAP_SECONDS:
+            return None
+        return closed - gap
 
 
 def output_dir(log_path: str) -> str:
@@ -94,18 +172,7 @@ def output_dir(log_path: str) -> str:
     conventional place when none does.
     """
 
-    logs_dir = os.path.dirname(os.path.abspath(log_path))
-    conventional = os.path.join(os.path.dirname(logs_dir), "slurm_out")
-    candidate = logs_dir
-    for _ in range(MAX_OUTPUT_DIR_DEPTH):
-        parent = os.path.dirname(candidate)
-        if parent == candidate:
-            break
-        found = os.path.join(parent, "slurm_out")
-        if os.path.isdir(found):
-            return found
-        candidate = parent
-    return conventional
+    return experiment_sibling_dir(log_path, "slurm_out")
 
 
 def batch_output_names(

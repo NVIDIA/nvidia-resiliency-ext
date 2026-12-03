@@ -82,9 +82,20 @@ def host_oom_evidence(
         matched = _matching_lines(output.text)
         if not matched:
             continue
+        # The kill's own moment, rather than the file's. slurm closes a batch
+        # output with the step cancellation, which reports on the kill instead
+        # of being it and can come long after; placing the record by the end
+        # of the file would place it that much too late. The file's last write
+        # is the fallback for a record carrying no stamp of its own.
+        at = output.closed_at
+        for _, text_line in matched:
+            stamped = output.instant_of(text_line)
+            if stamped is not None:
+                at = stamped
+                break
         # A record that cannot be placed in time cannot be attributed to a
         # cycle, and attributing it to the wrong one is worse than missing it.
-        if not claim.claims(output.closed_at):
+        if not claim.claims(at):
             continue
         for number, text_line in matched:
             if len(lines) >= _MAX_LINES:

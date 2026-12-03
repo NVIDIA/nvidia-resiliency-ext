@@ -54,6 +54,10 @@ RECORDED_CYCLE_SLACK_SECONDS = 120.0
 #: began and ended, as UTC instants rather than a local-time file stamp.
 _CYCLE_INFO_RE = re.compile(r"^cycle_info\.(?P<job>\d+)\.(?P<attempt>\d+)\.(?P<cycle>\d+)$")
 
+#: One of these records a handful of fields. Reading a bounded amount means
+#: a file that is not what its name says cannot exhaust memory.
+MAX_CYCLE_INFO_BYTES = 1024 * 1024
+
 
 def cycle_job_id(log_path: str) -> str | None:
     """The job this cycle log belongs to, from its name."""
@@ -102,11 +106,46 @@ class CycleClaim:
         return self.earliest <= when <= self.latest
 
 
-def _cycle_info_dir(log_path: str, job_id: str) -> str:
-    """Where the launcher records what it did, beside the logs it wrote."""
+#: How far above the log's own directory the experiment can be. A run may
+#: file its application logs a level or two inside it.
+MAX_EXPERIMENT_DEPTH = 3
+
+
+def experiment_sibling_dir(log_path: str, *parts: str) -> str:
+    """A directory beside the experiment's logs, searched upwards.
+
+    ``logs/`` is not always directly inside the experiment: a run may file
+    its logs under ``<experiment>/benchmark/logs`` while the launcher and
+    slurm both keep writing to ``<experiment>``. So the search walks up until
+    it finds the directory, and falls back to the conventional place - one
+    level above ``logs/`` - when it finds none, so that a miss stays a miss
+    rather than becoming a walk into an unrelated tree.
+    """
 
     logs_dir = os.path.dirname(os.path.abspath(log_path))
-    return os.path.join(os.path.dirname(logs_dir), "nvrx", job_id, "cycle_infos")
+    conventional = os.path.join(os.path.dirname(logs_dir), *parts)
+    candidate = logs_dir
+    for _ in range(MAX_EXPERIMENT_DEPTH):
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        found = os.path.join(parent, *parts)
+        if os.path.isdir(found):
+            return found
+        candidate = parent
+    return conventional
+
+
+def _cycle_info_dir(log_path: str, job_id: str) -> str:
+    """Where the launcher records what it did, beside the logs it wrote.
+
+    Searched the same way as the batch output directory, and for the same
+    reason: now that nothing is inferred when this is missing, looking in
+    only one place would lose every record of a run whose logs sit deeper
+    than the experiment.
+    """
+
+    return experiment_sibling_dir(log_path, "nvrx", job_id, "cycle_infos")
 
 
 def _instant(stamp: object) -> float | None:
@@ -148,9 +187,15 @@ def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]
         match = _CYCLE_INFO_RE.match(name)
         if match is None or match.group("job") != job_id:
             continue
+        path = os.path.join(directory, name)
+        # A named pipe here reports size zero and then blocks in the read
+        # until something writes to it. These run during preparation, so a
+        # block holds the analysis for as long as the pipe stays empty.
+        if not os.path.isfile(path):
+            continue
         try:
-            with open(os.path.join(directory, name), encoding="utf-8") as handle:
-                payload = json.load(handle)
+            with open(path, encoding="utf-8") as handle:
+                payload = json.loads(handle.read(MAX_CYCLE_INFO_BYTES))
         except (OSError, ValueError):
             continue
         start = _instant(payload.get("cycle_start_time"))

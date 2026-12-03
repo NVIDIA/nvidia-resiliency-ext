@@ -25,9 +25,9 @@ CYCLE_START = 1795316460.0
 CYCLE_END = 1795317507.0
 
 
-def _run(tmp_path, *, with_cycle_info=True, cycle=1, spans=None):
+def _run(tmp_path, *, with_cycle_info=True, cycle=1, spans=None, logs_relative="logs"):
     experiment = tmp_path / "myexperiment"
-    logs = experiment / "logs"
+    logs = experiment / logs_relative
     logs.mkdir(parents=True)
     log = logs / f"run_7000001_date_26-11-22_time_01-00-00_cycle{cycle}.log"
     log.write_text("x\n")
@@ -137,3 +137,19 @@ def test_two_cycles_ending_close_together_split_the_gap(tmp_path):
     assert second.claims(CYCLE_END + 40)
     assert first.claims(CYCLE_END + 1)
     assert not second.claims(CYCLE_END + 1)
+
+
+def test_the_record_is_found_when_the_logs_sit_deeper_than_it(tmp_path):
+    """The layout that already moved slurm_out out of reach, in 507d2bc6.
+
+    A run may file its application logs under ``<experiment>/benchmark/logs``
+    while the launcher keeps writing to ``<experiment>``. Looking one level
+    up and no further would now lose every such run outright, because there
+    is no longer anything to fall back to.
+    """
+
+    log = _run(tmp_path, logs_relative="benchmark/logs")
+
+    claim = cycle_claim(log)
+    assert claim is not None
+    assert claim.start == pytest.approx(CYCLE_START, abs=1.0)

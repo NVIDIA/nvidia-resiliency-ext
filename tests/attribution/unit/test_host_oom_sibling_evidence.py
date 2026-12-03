@@ -31,10 +31,33 @@ from nvidia_resiliency_ext.services.attrsvc.sibling_evidence import (
 JOB = "2200100"
 STEP = "2200159.0"
 
+#: What the node's clock reads against UTC. Nothing in a batch output says
+#: so, which is the point: every stamp inside one is this clock, unlabelled,
+#: and the offset measured on real outputs was exactly this.
+NODE_CLOCK_OFFSET = -7 * 3600
+
+#: How long after the kill slurmstepd closed the step, on real outputs.
+KILL_TO_CLOSE = 0.236
+
+
+def _stamp(local: float) -> str:
+    """How slurmstepd stamps a line: the node's clock, no year, no offset."""
+
+    return time.strftime(
+        "[%b %d %H:%M:%S.421225 293017 slurmstepd   0xfffff7ffaf20]", time.gmtime(local)
+    )
+
+
+def _oom_kill_line(local: float) -> str:
+    return (
+        f" 7: {_stamp(local)} error: Detected 153 oom_kill events in"
+        f" StepId={STEP}. Some of the step tasks have been OOM Killed."
+    )
+
+
 # Shapes taken from real batch output; every node name and id here is invented.
-OOM_KILL_LINE = (
-    " 7: [Sep 15 18:19:12.421225 293017 slurmstepd   0xfffff7ffaf20] error: Detected 153"
-    f" oom_kill events in StepId={STEP}. Some of the step tasks have been OOM Killed."
+OOM_KILL_LINE = _oom_kill_line(
+    datetime.datetime(2026, 9, 15, 18, 19, 12, tzinfo=datetime.timezone.utc).timestamp()
 )
 SRUN_OOM_LINE = "srun: error: node0001-T09: task 7: Out Of Memory"
 
@@ -45,27 +68,38 @@ BASE = datetime.datetime(2026, 9, 15, 18, 12, 35).timestamp()
 CYCLE = 600.0
 
 
-def _iso(at: float) -> str:
-    return datetime.datetime.fromtimestamp(at).strftime("%Y-%m-%dT%H:%M:%S")
+def _step_closed(local: float) -> str:
+    """The line slurm ends a batch output with, stamped on the node's clock."""
 
-
-def _step_closed(at: float) -> str:
     return (
-        f" 0: [Sep 15 18:19:12.657969 348890 slurmstepd   0xffffe27cf120] error: *** STEP"
-        f" {STEP} ON node0001-T01 CANCELLED AT {_iso(at)} DUE TO TASK FAILURE ***"
+        f" 0: {_stamp(local)} error: *** STEP {STEP} ON node0001-T01 CANCELLED AT"
+        f" {time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(local))} DUE TO TASK FAILURE ***"
     )
 
 
-def _wrapper_output(*, oom: bool, at: float, closing_marker: bool = True) -> str:
+def _wrapper_output(
+    *,
+    oom: bool,
+    at: float,
+    closing_marker: bool = True,
+    kill_to_close: float = KILL_TO_CLOSE,
+) -> str:
+    """One batch output whose last line was written at ``at``.
+
+    ``kill_to_close`` is how long the step took to be torn down after the
+    kill, which is the distance between the two stamps inside the file.
+    """
+
+    closed = at + NODE_CLOCK_OFFSET
     body = [
         " 0: /usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:64: FutureWarning",
         " 2:   import pynvml  # type: ignore[import]",
     ]
     if oom:
-        body += [OOM_KILL_LINE, SRUN_OOM_LINE]
+        body += [_oom_kill_line(closed - kill_to_close), SRUN_OOM_LINE]
     body.append(f"srun: Terminating StepId={STEP}")
     if closing_marker:
-        body.append(_step_closed(at))
+        body.append(_step_closed(closed))
     return "\n".join(body) + "\n"
 
 
@@ -145,11 +179,14 @@ def _batch_output(
     at: float,
     closing_marker: bool = True,
     mtime: float | None = None,
+    kill_to_close: float = KILL_TO_CLOSE,
 ) -> str:
     """One batch output for one attempt, ending at ``at``."""
 
     path = slurm_out / f"slurm-{JOB}_{task}.out"
-    path.write_text(_wrapper_output(oom=oom, at=at, closing_marker=closing_marker))
+    path.write_text(
+        _wrapper_output(oom=oom, at=at, closing_marker=closing_marker, kill_to_close=kill_to_close)
+    )
     stamp = at if mtime is None else mtime
     os.utime(path, (stamp, stamp))
     return str(path)
@@ -370,6 +407,55 @@ def test_the_mtime_places_the_record_rather_than_the_marker_inside_it(experiment
     )
 
     assert host_oom.host_oom_evidence(cycle) is not None
+
+
+def test_the_kill_is_placed_by_its_own_stamp_not_by_the_file_ending(experiment):
+    """The line that closes a batch output is not the event being placed.
+
+    slurm ends the output with the step cancellation, which reports on the
+    kill rather than being it. A step that takes twenty minutes to tear down
+    leaves that line twenty minutes late, and placing the record there puts
+    it in whichever cycle had started by then - here, the one after the one
+    that died.
+    """
+
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    killed = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    later = _cycle_log(logs, 2, mtime=BASE + 3 * CYCLE)
+    # Killed 100s before its cycle ended, file closed 1200s later, by which
+    # time the next cycle is well under way.
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE + 1100, kill_to_close=1200)
+
+    assert host_oom.host_oom_evidence(killed) is not None
+    assert host_oom.host_oom_evidence(later) is None
+
+
+@pytest.mark.parametrize("reader_zone", ["UTC", "America/Los_Angeles", "Asia/Tokyo"])
+def test_the_reader_s_own_timezone_does_not_move_the_record(experiment, reader_zone):
+    """The stamps are a clock nothing names, so only gaps between them count.
+
+    Reading one as an absolute time read it in whichever zone the reader
+    happened to run in; in a container, which runs UTC, that put every record
+    hours from its cycle.
+    """
+
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    killed = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE + 1100, kill_to_close=1200)
+
+    before = os.environ.get("TZ")
+    os.environ["TZ"] = reader_zone
+    time.tzset()
+    try:
+        assert host_oom.host_oom_evidence(killed) is not None
+    finally:
+        if before is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = before
+        time.tzset()
 
 
 def test_a_tree_copied_without_its_timestamps_keeps_its_record_unplaced(experiment):
