@@ -5,47 +5,23 @@ Usage guide
 Design Overview
 ****************
 
-Package users can mark sections of their code as "straggler detection sections". 
-Timing information is collected for such sections, which includes CPU (wall-clock) time spent in the section. 
-Additionally, CUDA kernels launched in the detection sections can be benchmarked. 
+Mark a section of a PyTorch workload to measure its elapsed wall-clock time on
+each rank. This includes time spent waiting on the host. Asynchronously launched
+device work can continue after the section exits.
 
-Based on the timings collected, the following performance scores are computed:
-   * For each detection section, there is a per-rank performance score based on the measured CPU wall-clock time spent in the section.
-   * [Optionally] All CUDA kernel timing information from all monitored sections is aggregated into a single per-rank GPU performance score.
+The detector reports two performance scores per section:
 
-Performance scores are scalar values from 0.0 (worst) to 1.0 (best), reflecting each rank's performance.
-A performance score can be interpreted as the ratio of current performance to reference performance.                                                                                                                                
-                                                                                                                                                                                
-Depending on the reference used, there are two types of performance scores:                              
-   * Relative performance score: The best-performing rank in the workload is used as a reference.                                                                                                                               
-   * Individual performance score: The best historical performance of the rank is used as a reference.                                                                                                                          
-                                                                                                                                                                                                                                    
-Examples:                                                                                                                                                                                                                           
-   * If the relative performance score is 0.5, it means that a rank is twice as slow as the fastest rank.         
-   * If the individual performance score is 0.5, it means that a rank is twice as slow as its best performance.
-                                                                                                                                                                                                                                    
-If there are 8 ranks and 2 sections "data_loading" and "fwd" defined, scores might look like this:
+* **Relative:** the fastest rank's median duration divided by this rank's median
+  duration in the current reporting window. The section must have samples on
+  every rank for a relative comparison.
+* **Individual:** this rank's best median duration across reporting windows
+  divided by its median duration in the current window.
 
-.. code-block:: text
-
-   Relative section performance scores:
-   {
-   'data_loading': {0: 0.961, 1: 0.919, 2: 0.941, 3: 0.999, 4: 1.0, 5: 0.847, 6: 0.591, 7: 0.788},
-   'fwd': {0: 0.994, 1: 0.949, 2: 0.994, 3: 0.998, 4: 1.0, 5: 0.947, 6: 0.991, 7: 0.988}
-   }
-   Relative GPU performance scores:
-   {
-   0: 0.703, 1: 0.978, 2: 0.689, 3: 0.663, 4: 0.673, 5: 0.925, 6: 0.720, 7: 0.737
-   }
-
-   # NOTE: GPU performance scores are not related to any particular section.
-
-   # 
-   # Individual scores have the same structure as relative scores.
-   #
-
-If the performance score drops below the specified threshold, the corresponding section or GPU is identified as a straggler.         
-To detect the stragglers, users should call the reporting function periodically and check the returned report object for stragglers.
+For example, if a data-loading section takes 20 ms on the fastest rank and
+40 ms on rank 7, rank 7's relative score is 0.5. By default,
+``report.identify_stragglers()`` returns the rank and hostname for scores below
+0.75, grouped by section. Pass ``section_rel_threshold`` and
+``section_indiv_threshold`` by keyword to set different cutoffs.
 
 Usage Overview
 ***************
@@ -59,7 +35,6 @@ Both methods yield the same results. Users can choose the API that is most conve
 .. note::
    If a detection section is monitored for CPU performance, a given section is supposed to run a similar amount of work on all ranks 
    (e.g., if a significant amount of additional work was conducted on rank 0, rank 0 would be identified as a straggler).
-   Captured CUDA kernels can differ between ranks, but there should be some subset common to all ranks.
    The simplest approach might be to wrap the model's ``forward`` call.
 
 Using ``Detector.detection_section``:
@@ -77,10 +52,10 @@ Using ``Detector.detection_section``:
       
       ...
 
-      with straggler.Detector.detection_section("data_loading", profile_cuda=False):
+      with straggler.Detector.detection_section("data_loading"):
          data, labels = data_loader.get_next_batch()
 
-      with straggler.Detector.detection_section("fwd", profile_cuda=True):
+      with straggler.Detector.detection_section("fwd"):
          out = model(data)
       ...
 
@@ -98,7 +73,7 @@ Using ``Detector.wrap_callables``:
 
 .. code-block:: python
 
-   import nvidia_resiliency_ext.straggler as straggler
+   import nvidia_resiliency_ext.attribution.straggler as straggler
 
    straggler.Detector.initialize(
       scores_to_compute=["relative_perf_scores", "individual_perf_scores"],
@@ -142,7 +117,7 @@ The report generation will occur **approximately** within each time period speci
 
 .. code-block:: python
 
-   import nvidia_resiliency_ext.straggler as straggler
+   import nvidia_resiliency_ext.attribution.straggler as straggler
 
    straggler.Detector.initialize(report_time_interval=300, ...) # Report every 5 minutes
 
@@ -166,15 +141,14 @@ The report generation will occur **approximately** within each time period speci
 Reducing the Overhead
 ---------------------
 
-CUDA kernel profiling imposes some small step time overhead that depends on the workload but generally is expected to be <1%. 
-If needed, the amount of overhead can be reduced with ``Detector.initialize(profiling_interval=...)``. 
+Use ``Detector.initialize(profiling_interval=...)`` to sample fewer section entries.
 If ``profiling_interval`` is > 1, only a fraction of section runs are profiled. 
 
 ``Detector.generate_report()`` overhead depends on the ``Detector.initialize`` parameters:
    * Relative performance score calculation (``scores_to_compute=["relative_perf_scores", ...]``) involves sharing some data between ranks.
    * If ``gather_on_rank0=True``, results from all ranks are gathered on rank 0.
 
-Hence, the following initialization parameters can be used to avoid any inter-rank synchronization:
+Hence, the following initialization parameters can be used to avoid inter-rank synchronization when calling ``generate_report()``:
 
 .. code-block:: python
 

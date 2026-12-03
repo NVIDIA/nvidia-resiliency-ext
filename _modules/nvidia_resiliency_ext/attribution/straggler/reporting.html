@@ -95,9 +95,8 @@
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">collections</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">dataclasses</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">math</span>
 <span class="kn">import</span><span class="w"> </span><span class="nn">time</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Tuple</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span><span class="p">,</span> <span class="n">Dict</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Optional</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
@@ -105,7 +104,7 @@
 <span class="kn">from</span><span class="w"> </span><span class="nn">.name_mapper</span><span class="w"> </span><span class="kn">import</span> <span class="n">NameMapper</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.statistics</span><span class="w"> </span><span class="kn">import</span> <span class="n">Statistic</span>
 
-<span class="n">_SummaryType</span> <span class="o">=</span> <span class="n">Mapping</span><span class="p">[</span><span class="n">Statistic</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span>  <span class="c1"># type alias for kernel or section statistics</span>
+<span class="n">_SummaryType</span> <span class="o">=</span> <span class="n">Mapping</span><span class="p">[</span><span class="n">Statistic</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span>  <span class="c1"># type alias for section statistics</span>
 
 
 <div class="viewcode-block" id="StragglerId">
@@ -143,25 +142,19 @@
 <span class="sd">    Containers can be empty if there are no results.</span>
 
 <span class="sd">    Attributes:</span>
-<span class="sd">    - `gpu_relative_perf_scores`: Rank -&gt; GPU relative performance score.</span>
 <span class="sd">    - `section_relative_perf_scores`: Section name -&gt; (Rank -&gt; Section relative performance score).</span>
-<span class="sd">    - `gpu_individual_perf_scores`: Rank -&gt; GPU individual performance score.</span>
 <span class="sd">    - `section_individual_perf_scores`: Section name -&gt; (Rank -&gt; Section individual performance score).</span>
 <span class="sd">    - `rank_to_node`: Rank -&gt; Node name, an auxiliary mapping useful for results reporting.</span>
 <span class="sd">    - `local_section_summaries`: Local (e.g., this rank) timing stats for each user-defined section/context.</span>
-<span class="sd">    - `local_kernel_summaries`: Local (e.g., this rank) timing stats for each captured CUDA kernel.</span>
 <span class="sd">    - `generate_report_elapsed_time`: How long it took to generate this report.</span>
 <span class="sd">    - `gather_on_rank0`: Mode for results gathering.</span>
 <span class="sd">    - `rank`: Rank of the current report. `None` if not corresponding to any rank (i.e., `gather_on_rank0=True`).</span>
 <span class="sd">    """</span>
 
-    <span class="n">gpu_relative_perf_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span>
     <span class="n">section_relative_perf_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span>
-    <span class="n">gpu_individual_perf_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span>
     <span class="n">section_individual_perf_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span>
     <span class="n">rank_to_node</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span>
     <span class="n">local_section_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span>
-    <span class="n">local_kernel_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span>
     <span class="n">generate_report_elapsed_time</span><span class="p">:</span> <span class="nb">float</span>
     <span class="n">gather_on_rank0</span><span class="p">:</span> <span class="nb">bool</span>
     <span class="n">rank</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span>
@@ -170,43 +163,23 @@
 <a class="viewcode-back" href="../../../../straggler_det/api/reporting.html#nvidia_resiliency_ext.attribution.straggler.reporting.Report.identify_stragglers">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">identify_stragglers</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
-        <span class="n">gpu_rel_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.75</span><span class="p">,</span>
+        <span class="o">*</span><span class="p">,</span>
         <span class="n">section_rel_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.75</span><span class="p">,</span>
-        <span class="n">gpu_indiv_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.75</span><span class="p">,</span>
         <span class="n">section_indiv_threshold</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">0.75</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Identify the ranks with straggler GPUs based on performance</span>
-<span class="sd">        thresholds.</span>
+<span class="w">        </span><span class="sd">"""Identify slow ranks for each section using performance score thresholds.</span>
 
 <span class="sd">        Args:</span>
-<span class="sd">            gpu_rel_threshold (float): The threshold for relative GPU performance scores to identify stragglers. Default is 0.75</span>
 <span class="sd">            section_rel_threshold (float): The threshold for relative sections performance scores. Default is 0.75</span>
-<span class="sd">            gpu_indiv_threshold (float): The threshold for individual GPU performance scores. Default is 0.75</span>
 <span class="sd">            section_indiv_threshold (float): The threshold for individual section performance scores. Default is 0.75</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            Dict with string keys:</span>
-<span class="sd">                - 'straggler_gpus_relative' (Set[StragglerId]): Stragglers with relative GPU performance scores below the threshold</span>
-<span class="sd">                - 'straggler_gpus_individual' (Set[StragglerId]): Stragglers with individual GPU performance scores below the threshold</span>
 <span class="sd">                - 'straggler_sections_relative' (Dict[str, Set[StragglerId]]): Sections with ranks having relative performance scores below the threshold</span>
 <span class="sd">                - 'straggler_sections_individual' (Dict[str, Set[StragglerId]]): Sections with ranks having individual performance scores below the threshold</span>
 <span class="sd">        """</span>
 
         <span class="n">stragglers</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="s1">'straggler_gpus_relative'</span><span class="p">:</span> <span class="p">(</span>
-                <span class="p">{</span>
-                    <span class="n">StragglerId</span><span class="p">(</span><span class="n">rank</span><span class="o">=</span><span class="n">r</span><span class="p">,</span> <span class="n">node</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rank_to_node</span><span class="p">[</span><span class="n">r</span><span class="p">])</span>
-                    <span class="k">for</span> <span class="n">r</span><span class="p">,</span> <span class="n">d</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">gpu_relative_perf_scores</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-                    <span class="k">if</span> <span class="n">d</span> <span class="o">&lt;</span> <span class="n">gpu_rel_threshold</span>
-                <span class="p">}</span>
-            <span class="p">),</span>
-            <span class="s1">'straggler_gpus_individual'</span><span class="p">:</span> <span class="p">(</span>
-                <span class="p">{</span>
-                    <span class="n">StragglerId</span><span class="p">(</span><span class="n">rank</span><span class="o">=</span><span class="n">r</span><span class="p">,</span> <span class="n">node</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rank_to_node</span><span class="p">[</span><span class="n">r</span><span class="p">])</span>
-                    <span class="k">for</span> <span class="n">r</span><span class="p">,</span> <span class="n">d</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">gpu_individual_perf_scores</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-                    <span class="k">if</span> <span class="n">d</span> <span class="o">&lt;</span> <span class="n">gpu_indiv_threshold</span>
-                <span class="p">}</span>
-            <span class="p">),</span>
             <span class="s1">'straggler_sections_relative'</span><span class="p">:</span> <span class="p">{},</span>
             <span class="s1">'straggler_sections_individual'</span><span class="p">:</span> <span class="p">{},</span>
         <span class="p">}</span>
@@ -244,7 +217,7 @@
 <a class="viewcode-back" href="../../../../straggler_det/api/reporting.html#nvidia_resiliency_ext.attribution.straggler.reporting.ReportGenerator">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ReportGenerator</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""This class is responsible for generating the performance report, based</span>
-<span class="sd">    on the section and kernel summaries (section/kernel name -&gt; stats).</span>
+<span class="sd">    on the wall-clock timing summaries for each section.</span>
 
 <span class="sd">    It is guaranteed that `.generate_report` is called on all ranks,</span>
 <span class="sd">    so any required data synchronization can be done here.</span>
@@ -269,14 +242,10 @@
         <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_indiv_scores</span> <span class="o">=</span> <span class="s1">'individual_perf_scores'</span> <span class="ow">in</span> <span class="n">scores_to_compute</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span> <span class="o">=</span> <span class="n">gather_on_rank0</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">group</span> <span class="o">=</span> <span class="n">pg</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">world_size</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">get_world_size</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">get_rank</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">node_name</span> <span class="o">=</span> <span class="n">node_name</span>
 
-        <span class="c1"># dicts of best median execution times, used for individual scores normalization</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">min_local_kernel_times</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
-            <span class="k">lambda</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'inf'</span><span class="p">)</span>
-        <span class="p">)</span>
+        <span class="c1"># Best median observed on this rank for each section.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
             <span class="k">lambda</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'inf'</span><span class="p">)</span>
         <span class="p">)</span>
@@ -307,102 +276,19 @@
             <span class="n">section_to_score</span><span class="p">[</span><span class="n">section</span><span class="p">]</span> <span class="o">=</span> <span class="n">score</span>
         <span class="k">return</span> <span class="n">section_to_score</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_compute_gpu_perf_score</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">kernels_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-        <span class="n">reference</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Compute local rank GPU performance score (0...1) based on the gathered</span>
-<span class="sd">        kernel summaries."""</span>
-
-        <span class="c1"># GPU scoring algorithm outline:</span>
-        <span class="c1"># for each kernel calculate ratio: reference median / median time on this rank</span>
-        <span class="c1"># reference median can be:</span>
-        <span class="c1"># - min of median times across all ranks (aka "workload min")</span>
-        <span class="c1"># - min median ever observed on this rank (aka "rank historical min")</span>
-        <span class="c1"># compute final result, as a weighted arithmetic average of all kernel scores,</span>
-        <span class="c1"># using total time spent in the kernel as a weight.</span>
-        <span class="c1"># Kernels thet were not executed on all ranks are skipped.</span>
-        <span class="c1"># (TODO can we allow for different ranks to capture different kernels?).</span>
-
-        <span class="n">rank_score</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">kernels_summaries</span><span class="p">:</span>
-            <span class="n">weighted_scores_sum</span> <span class="o">=</span> <span class="mf">0.0</span>
-            <span class="n">weights_sum</span> <span class="o">=</span> <span class="mf">0.0</span>
-            <span class="n">num_common_kernels</span> <span class="o">=</span> <span class="mi">0</span>
-            <span class="k">for</span> <span class="n">kernel</span><span class="p">,</span> <span class="n">summary</span> <span class="ow">in</span> <span class="n">kernels_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-                <span class="n">ref</span> <span class="o">=</span> <span class="n">reference</span><span class="p">[</span><span class="n">kernel</span><span class="p">]</span>
-                <span class="k">if</span> <span class="n">math</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">ref</span><span class="p">):</span>
-                    <span class="k">continue</span>  <span class="c1"># no reference for this kernel, some ranks have not executed it</span>
-                <span class="n">num_common_kernels</span> <span class="o">+=</span> <span class="mi">1</span>
-                <span class="n">score</span> <span class="o">=</span> <span class="n">ref</span> <span class="o">/</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">]</span>
-                <span class="n">weight</span> <span class="o">=</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">NUM</span><span class="p">]</span> <span class="o">*</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">AVG</span><span class="p">]</span>
-                <span class="n">weighted_scores_sum</span> <span class="o">+=</span> <span class="n">score</span> <span class="o">*</span> <span class="n">weight</span>
-                <span class="n">weights_sum</span> <span class="o">+=</span> <span class="n">weight</span>
-            <span class="k">if</span> <span class="n">num_common_kernels</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">:</span>
-                <span class="n">rank_score</span> <span class="o">=</span> <span class="n">weighted_scores_sum</span> <span class="o">/</span> <span class="n">weights_sum</span>
-        <span class="k">return</span> <span class="n">rank_score</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_all_reduce_times</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">kernel_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-        <span class="n">section_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]:</span>
-<span class="w">        </span><span class="sd">"""Get minimum (across all ranks) median times for kernels and sections</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            kernel_summaries: local kernel summaries</span>
-<span class="sd">            section_summaries: local section summaries</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Tuple of dicts: kernel name -&gt; min median time, section name -&gt; min median time</span>
-<span class="sd">        """</span>
-        <span class="c1"># Pack local median times into a tensor, then all-reduce it</span>
-        <span class="n">num_kernels</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">kernel_counter</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_all_reduce_times</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">section_summaries</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">"""Find the fastest median per section. A missing rank makes the comparison undefined."""</span>
         <span class="n">num_sections</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">section_counter</span>
-        <span class="n">total_len</span> <span class="o">=</span> <span class="n">num_kernels</span> <span class="o">+</span> <span class="n">num_sections</span>
-        <span class="n">times_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">total_len</span><span class="p">,),</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s1">'cpu'</span><span class="p">)</span>
-        <span class="k">for</span> <span class="n">k</span> <span class="ow">in</span> <span class="n">kernel_summaries</span><span class="p">:</span>
-            <span class="n">idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_kernel_id</span><span class="p">(</span><span class="n">k</span><span class="p">)</span>
-            <span class="n">times_tensor</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">kernel_summaries</span><span class="p">[</span><span class="n">k</span><span class="p">][</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">]</span>
-        <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">section_summaries</span><span class="p">:</span>
-            <span class="n">idx</span> <span class="o">=</span> <span class="n">num_kernels</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_id</span><span class="p">(</span><span class="n">s</span><span class="p">)</span>
-            <span class="n">times_tensor</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">section_summaries</span><span class="p">[</span><span class="n">s</span><span class="p">][</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">]</span>
-        <span class="n">times_tensor</span> <span class="o">=</span> <span class="n">times_tensor</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dist_utils</span><span class="o">.</span><span class="n">get_device_for_backend</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">))</span>
-        <span class="n">dist_utils</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">times_tensor</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">ReduceOp</span><span class="o">.</span><span class="n">MIN</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
-        <span class="c1"># Unpack reduced tensor into dicts of name-&gt;score</span>
-        <span class="c1"># NOTE: -1 will be obtained if some rank(s) did not have stats for given kernel/section</span>
-        <span class="c1"># convert these to NaNs, to simplify further processing.</span>
-        <span class="n">times_tensor</span> <span class="o">=</span> <span class="n">times_tensor</span><span class="o">.</span><span class="n">cpu</span><span class="p">()</span>
-        <span class="n">min_kernel_times</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="k">for</span> <span class="n">kernel_id</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_kernels</span><span class="p">):</span>
-            <span class="n">kernel_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_kernel_name</span><span class="p">(</span><span class="n">kernel_id</span><span class="p">)</span>
-            <span class="n">val</span> <span class="o">=</span> <span class="n">times_tensor</span><span class="p">[</span><span class="n">kernel_id</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-            <span class="n">min_kernel_times</span><span class="p">[</span><span class="n">kernel_name</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span> <span class="k">if</span> <span class="n">val</span> <span class="o">&gt;=</span> <span class="mf">0.0</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">)</span>
-        <span class="n">min_section_times</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="k">for</span> <span class="n">section_id</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_sections</span><span class="p">):</span>
-            <span class="n">section_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_name</span><span class="p">(</span><span class="n">section_id</span><span class="p">)</span>
-            <span class="n">val</span> <span class="o">=</span> <span class="n">times_tensor</span><span class="p">[</span><span class="n">num_kernels</span> <span class="o">+</span> <span class="n">section_id</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-            <span class="n">min_section_times</span><span class="p">[</span><span class="n">section_name</span><span class="p">]</span> <span class="o">=</span> <span class="n">val</span> <span class="k">if</span> <span class="n">val</span> <span class="o">&gt;=</span> <span class="mf">0.0</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">)</span>
-        <span class="k">return</span> <span class="n">min_kernel_times</span><span class="p">,</span> <span class="n">min_section_times</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_update_local_min_times</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">kernel_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-        <span class="n">section_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Update minimum median times observed on this rank</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            kernel_summaries: local kernel summaries</span>
-<span class="sd">            section_summaries: local section summaries</span>
-<span class="sd">        """</span>
-        <span class="k">for</span> <span class="n">kernel</span><span class="p">,</span> <span class="n">summary</span> <span class="ow">in</span> <span class="n">kernel_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-            <span class="n">new_val</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">min_local_kernel_times</span><span class="p">[</span><span class="n">kernel</span><span class="p">],</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">])</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">min_local_kernel_times</span><span class="p">[</span><span class="n">kernel</span><span class="p">]</span> <span class="o">=</span> <span class="n">new_val</span>
-        <span class="k">for</span> <span class="n">section</span><span class="p">,</span> <span class="n">summary</span> <span class="ow">in</span> <span class="n">section_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
-            <span class="n">new_val</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">[</span><span class="n">section</span><span class="p">],</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">])</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">[</span><span class="n">section</span><span class="p">]</span> <span class="o">=</span> <span class="n">new_val</span>
+        <span class="n">times</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">num_sections</span><span class="p">,),</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">summary</span> <span class="ow">in</span> <span class="n">section_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+            <span class="n">times</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_id</span><span class="p">(</span><span class="n">name</span><span class="p">)]</span> <span class="o">=</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">]</span>
+        <span class="k">if</span> <span class="n">num_sections</span><span class="p">:</span>
+            <span class="n">times</span> <span class="o">=</span> <span class="n">times</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dist_utils</span><span class="o">.</span><span class="n">get_device_for_backend</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">))</span>
+            <span class="n">dist_utils</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">times</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">ReduceOp</span><span class="o">.</span><span class="n">MIN</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">{</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_name</span><span class="p">(</span><span class="n">i</span><span class="p">):</span> <span class="n">value</span> <span class="k">if</span> <span class="n">value</span> <span class="o">&gt;=</span> <span class="mi">0</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">times</span><span class="o">.</span><span class="n">tolist</span><span class="p">())</span>
+        <span class="p">}</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_maybe_gather_rank_to_node</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Gather auxiliary rank to node mapping if not gathered yet"""</span>
@@ -418,103 +304,33 @@
                 <span class="c1"># in this case each rank deals only with its own results</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">rank_to_node</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">node_name</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_filter_out_nccl_kernels</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">kernel_summaries</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">]:</span>
-        <span class="c1"># TODO: NCCL kernels are skipped due to huge differences in execution time between ranks observerd:</span>
-        <span class="c1"># E.g. `*ncclDevKernel_AllReduce_Sum*` MED=256us on a "fast" rank VS MED=3369us on a "slow" rank; need to:</span>
-        <span class="c1"># - Explain that behaviour</span>
-        <span class="c1"># - Decide on NCCL kernels: should we skip them all? or just a subset?</span>
-        <span class="c1"># - Is the kernel name reliable way to identify NCCL kernels?</span>
-        <span class="k">return</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="n">v</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">kernel_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">()</span> <span class="k">if</span> <span class="s2">"ncclDev"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">k</span><span class="p">}</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_get_tensor_from_scores</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">gpu_individual_score</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-        <span class="n">sections_individual_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span>
-        <span class="n">gpu_relative_score</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-        <span class="n">sections_relative_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span>
-    <span class="p">):</span>
-<span class="w">        </span><span class="sd">"""Pack local GPU and section scores into a flat/1D CPU tensor"""</span>
-        <span class="n">sections_individual_scores</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
-            <span class="k">lambda</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">),</span> <span class="n">sections_individual_scores</span>
-        <span class="p">)</span>
-        <span class="n">sections_relative_scores</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
-            <span class="k">lambda</span><span class="p">:</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">),</span> <span class="n">sections_relative_scores</span>
-        <span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_gather_results_on_rank0</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">individual_scores</span><span class="p">,</span> <span class="n">relative_scores</span><span class="p">):</span>
         <span class="n">num_sections</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">section_counter</span>
-        <span class="n">num_scores_per_rank</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">+</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">num_sections</span>
-        <span class="n">scores_tensor</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="n">num_scores_per_rank</span><span class="p">,),</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="s1">'cpu'</span><span class="p">)</span>
-        <span class="n">scores_tensor</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">=</span> <span class="n">gpu_individual_score</span>
-        <span class="n">scores_tensor</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">=</span> <span class="n">gpu_relative_score</span>
-        <span class="k">for</span> <span class="n">section_id</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_sections</span><span class="p">):</span>
-            <span class="n">section_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_name</span><span class="p">(</span><span class="n">section_id</span><span class="p">)</span>
-            <span class="n">scores_tensor</span><span class="p">[</span><span class="mi">2</span> <span class="o">+</span> <span class="n">section_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">sections_individual_scores</span><span class="p">[</span><span class="n">section_name</span><span class="p">]</span>
-            <span class="n">scores_tensor</span><span class="p">[</span><span class="mi">2</span> <span class="o">+</span> <span class="n">num_sections</span> <span class="o">+</span> <span class="n">section_id</span><span class="p">]</span> <span class="o">=</span> <span class="n">sections_relative_scores</span><span class="p">[</span><span class="n">section_name</span><span class="p">]</span>
-        <span class="k">return</span> <span class="n">scores_tensor</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">num_sections</span><span class="p">:</span>
+            <span class="k">return</span> <span class="p">{},</span> <span class="p">{}</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_get_scores_from_tensor</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="nb">float</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="nb">float</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Unpack flat/1D tensor obtained with `_get_tensor_from_scores`"""</span>
-        <span class="n">gpu_individual_score</span> <span class="o">=</span> <span class="n">tensor</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-        <span class="n">gpu_relative_score</span> <span class="o">=</span> <span class="n">tensor</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-        <span class="n">num_sections</span> <span class="o">=</span> <span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">tensor</span><span class="p">)</span> <span class="o">-</span> <span class="mi">2</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span>
-        <span class="k">assert</span> <span class="n">num_sections</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">section_counter</span>
-        <span class="n">sections_individual_scores</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="n">sections_relative_scores</span> <span class="o">=</span> <span class="p">{}</span>
-        <span class="k">for</span> <span class="n">section_id</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_sections</span><span class="p">):</span>
-            <span class="n">section_name</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_name</span><span class="p">(</span><span class="n">section_id</span><span class="p">)</span>
-            <span class="n">sections_individual_scores</span><span class="p">[</span><span class="n">section_name</span><span class="p">]</span> <span class="o">=</span> <span class="n">tensor</span><span class="p">[</span><span class="mi">2</span> <span class="o">+</span> <span class="n">section_id</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-            <span class="n">sections_relative_scores</span><span class="p">[</span><span class="n">section_name</span><span class="p">]</span> <span class="o">=</span> <span class="n">tensor</span><span class="p">[</span><span class="mi">2</span> <span class="o">+</span> <span class="n">num_sections</span> <span class="o">+</span> <span class="n">section_id</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="n">gpu_individual_score</span><span class="p">,</span>
-            <span class="n">sections_individual_scores</span><span class="p">,</span>
-            <span class="n">gpu_relative_score</span><span class="p">,</span>
-            <span class="n">sections_relative_scores</span><span class="p">,</span>
-        <span class="p">)</span>
-
-    <span class="k">def</span><span class="w"> </span><span class="nf">_gather_results_on_rank0</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">gpu_individual_score</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-        <span class="n">sections_individual_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span>
-        <span class="n">gpu_relative_score</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
-        <span class="n">sections_relative_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">],</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Tuple</span><span class="p">[</span><span class="n">Mapping</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Collect all perf scores on rank0 and return them in the expected output format"""</span>
-        <span class="n">scores_tensor</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_tensor_from_scores</span><span class="p">(</span>
-            <span class="n">gpu_individual_score</span><span class="p">,</span>
-            <span class="n">sections_individual_scores</span><span class="p">,</span>
-            <span class="n">gpu_relative_score</span><span class="p">,</span>
-            <span class="n">sections_relative_scores</span><span class="p">,</span>
-        <span class="p">)</span>
-
-        <span class="n">gather_list</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">(</span><span class="n">scores_tensor</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
-
-        <span class="n">res_gi</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># rank -&gt; GPU individual score</span>
-        <span class="n">res_gr</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># rank -&gt; GPU relative score</span>
-        <span class="n">res_si</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
-            <span class="nb">dict</span>
-        <span class="p">)</span>  <span class="c1"># section -&gt; (rank-&gt;section individual score)</span>
-        <span class="n">res_sr</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span>
-            <span class="nb">dict</span>
-        <span class="p">)</span>  <span class="c1"># section -&gt; (rank-&gt;section relative score)</span>
+        <span class="c1"># A fixed section order lets each rank send just its scores. Missing samples stay NaN.</span>
+        <span class="n">scores</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">full</span><span class="p">((</span><span class="mi">2</span><span class="p">,</span> <span class="n">num_sections</span><span class="p">),</span> <span class="nb">float</span><span class="p">(</span><span class="s2">"nan"</span><span class="p">),</span> <span class="n">device</span><span class="o">=</span><span class="s2">"cpu"</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">row</span><span class="p">,</span> <span class="n">section_scores</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">((</span><span class="n">individual_scores</span><span class="p">,</span> <span class="n">relative_scores</span><span class="p">)):</span>
+            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">score</span> <span class="ow">in</span> <span class="n">section_scores</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="n">scores</span><span class="p">[</span><span class="n">row</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">get_section_id</span><span class="p">(</span><span class="n">name</span><span class="p">)]</span> <span class="o">=</span> <span class="n">score</span>
+        <span class="n">gathered</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">(</span><span class="n">scores</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
+        <span class="n">individual</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span><span class="nb">dict</span><span class="p">)</span>
+        <span class="n">relative</span> <span class="o">=</span> <span class="n">collections</span><span class="o">.</span><span class="n">defaultdict</span><span class="p">(</span><span class="nb">dict</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-            <span class="c1"># convert gathered per-rank scores into the final multi-rank dicts</span>
-            <span class="k">for</span> <span class="n">r</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">world_size</span><span class="p">):</span>
-                <span class="n">gi</span><span class="p">,</span> <span class="n">si</span><span class="p">,</span> <span class="n">gr</span><span class="p">,</span> <span class="n">sr</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_get_scores_from_tensor</span><span class="p">(</span><span class="n">gather_list</span><span class="p">[</span><span class="n">r</span><span class="p">])</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_indiv_scores</span><span class="p">:</span>
-                    <span class="n">res_gi</span><span class="p">[</span><span class="n">r</span><span class="p">]</span> <span class="o">=</span> <span class="n">gi</span>
-                    <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">si</span><span class="p">:</span>
-                        <span class="n">res_si</span><span class="p">[</span><span class="n">s</span><span class="p">]</span><span class="o">.</span><span class="n">update</span><span class="p">({</span><span class="n">r</span><span class="p">:</span> <span class="n">si</span><span class="p">[</span><span class="n">s</span><span class="p">]})</span>
-                <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span><span class="p">:</span>
-                    <span class="n">res_gr</span><span class="p">[</span><span class="n">r</span><span class="p">]</span> <span class="o">=</span> <span class="n">gr</span>
-                    <span class="k">for</span> <span class="n">s</span> <span class="ow">in</span> <span class="n">sr</span><span class="p">:</span>
-                        <span class="n">res_sr</span><span class="p">[</span><span class="n">s</span><span class="p">]</span><span class="o">.</span><span class="n">update</span><span class="p">({</span><span class="n">r</span><span class="p">:</span> <span class="n">sr</span><span class="p">[</span><span class="n">s</span><span class="p">]})</span>
-        <span class="k">return</span> <span class="n">res_gi</span><span class="p">,</span> <span class="nb">dict</span><span class="p">(</span><span class="n">res_si</span><span class="p">),</span> <span class="n">res_gr</span><span class="p">,</span> <span class="nb">dict</span><span class="p">(</span><span class="n">res_sr</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">rank</span><span class="p">,</span> <span class="n">rank_scores</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">gathered</span><span class="p">):</span>
+                <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">name</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">id_to_section_name</span><span class="p">):</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_indiv_scores</span><span class="p">:</span>
+                        <span class="n">individual</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="n">rank</span><span class="p">]</span> <span class="o">=</span> <span class="n">rank_scores</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span><span class="p">:</span>
+                        <span class="n">relative</span><span class="p">[</span><span class="n">name</span><span class="p">][</span><span class="n">rank</span><span class="p">]</span> <span class="o">=</span> <span class="n">rank_scores</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="n">i</span><span class="p">]</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
+        <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="n">individual</span><span class="p">),</span> <span class="nb">dict</span><span class="p">(</span><span class="n">relative</span><span class="p">)</span>
 
 <div class="viewcode-block" id="ReportGenerator.generate_report">
 <a class="viewcode-back" href="../../../../straggler_det/api/reporting.html#nvidia_resiliency_ext.attribution.straggler.reporting.ReportGenerator.generate_report">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">generate_report</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">section_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
-        <span class="n">kernel_summaries</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">_SummaryType</span><span class="p">],</span>
     <span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Generate a performance report based on the given summaries.</span>
 
@@ -529,7 +345,6 @@
 
 <span class="sd">        Args:</span>
 <span class="sd">            section_summaries (dict): Timing stats collected for user-defined sections on the current rank.</span>
-<span class="sd">            kernel_summaries (dict): Timing stats collected for captured CUDA kernels on the current rank.</span>
 
 <span class="sd">        Returns:</span>
 <span class="sd">            A `Report` object containing the performance scores and summaries,</span>
@@ -538,113 +353,48 @@
 
         <span class="n">report_start</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">perf_counter_ns</span><span class="p">()</span>
 
-        <span class="c1"># update rank and world size in case they are not set</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">world_size</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">get_world_size</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
+        <span class="c1"># The process group may have been initialized after the detector.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">=</span> <span class="n">dist_utils</span><span class="o">.</span><span class="n">get_rank</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">group</span><span class="p">)</span>
 
-        <span class="n">kernel_summaries</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_filter_out_nccl_kernels</span><span class="p">(</span><span class="n">kernel_summaries</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_gather_rank_to_node</span><span class="p">()</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">gather_and_assign_ids</span><span class="p">(</span><span class="nb">list</span><span class="p">(</span><span class="n">section_summaries</span><span class="p">))</span>
 
-        <span class="bp">self</span><span class="o">.</span><span class="n">_maybe_gather_rank_to_node</span><span class="p">()</span>  <span class="c1"># one time rank-&gt;node mapping synchronization</span>
-
-        <span class="c1"># prepare name mapper, so we can map kernel/section names to integer IDs if needed.</span>
-        <span class="c1"># name mapper is not used if there is no inter-rank synchronization e.g.</span>
-        <span class="c1"># with individual scores only + no gather_on_rank0. NOTE: inter-rank names synchronization</span>
-        <span class="c1"># is expected to happen just at the beginning, when there are new kernels/sections captured.</span>
-        <span class="n">need_name_mapper</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span>
-        <span class="k">if</span> <span class="n">need_name_mapper</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">name_mapper</span><span class="o">.</span><span class="n">gather_and_assign_ids</span><span class="p">(</span>
-                <span class="n">kernel_names</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">kernel_summaries</span><span class="o">.</span><span class="n">keys</span><span class="p">()),</span>
-                <span class="n">section_names</span><span class="o">=</span><span class="nb">list</span><span class="p">(</span><span class="n">section_summaries</span><span class="o">.</span><span class="n">keys</span><span class="p">()),</span>
-            <span class="p">)</span>
-
-        <span class="n">gpu_individual_score</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">)</span>
-        <span class="n">sections_individual_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">individual</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_indiv_scores</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_update_local_min_times</span><span class="p">(</span><span class="n">kernel_summaries</span><span class="p">,</span> <span class="n">section_summaries</span><span class="p">)</span>
-            <span class="n">gpu_individual_score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_gpu_perf_score</span><span class="p">(</span>
-                <span class="n">kernel_summaries</span><span class="p">,</span>
-                <span class="n">reference</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">min_local_kernel_times</span><span class="p">,</span>
-            <span class="p">)</span>
-            <span class="n">sections_individual_scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_sections_perf_scores</span><span class="p">(</span>
-                <span class="n">section_summaries</span><span class="p">,</span>
-                <span class="n">reference</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">,</span>
+            <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">summary</span> <span class="ow">in</span> <span class="n">section_summaries</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span><span class="p">[</span><span class="n">name</span><span class="p">],</span> <span class="n">summary</span><span class="p">[</span><span class="n">Statistic</span><span class="o">.</span><span class="n">MED</span><span class="p">]</span>
+                <span class="p">)</span>
+            <span class="n">individual</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_sections_perf_scores</span><span class="p">(</span>
+                <span class="n">section_summaries</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">min_local_section_times</span>
             <span class="p">)</span>
 
-        <span class="n">gpu_relative_score</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="nb">float</span><span class="p">(</span><span class="s1">'nan'</span><span class="p">)</span>
-        <span class="n">sections_relative_scores</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">relative</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span><span class="p">:</span>
-            <span class="n">min_workload_kernel_times</span><span class="p">,</span> <span class="n">min_workload_section_times</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_all_reduce_times</span><span class="p">(</span>
-                <span class="n">kernel_summaries</span><span class="p">,</span> <span class="n">section_summaries</span>
+            <span class="n">relative</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_sections_perf_scores</span><span class="p">(</span>
+                <span class="n">section_summaries</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_all_reduce_times</span><span class="p">(</span><span class="n">section_summaries</span><span class="p">)</span>
             <span class="p">)</span>
-            <span class="n">gpu_relative_score</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_gpu_perf_score</span><span class="p">(</span>
-                <span class="n">kernel_summaries</span><span class="p">,</span>
-                <span class="n">reference</span><span class="o">=</span><span class="n">min_workload_kernel_times</span><span class="p">,</span>
-            <span class="p">)</span>
-            <span class="n">sections_relative_scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_compute_sections_perf_scores</span><span class="p">(</span>
-                <span class="n">section_summaries</span><span class="p">,</span>
-                <span class="n">reference</span><span class="o">=</span><span class="n">min_workload_section_times</span><span class="p">,</span>
-            <span class="p">)</span>
-
-        <span class="c1"># now we have scores for the local rank, need to format them for the report</span>
-        <span class="n">res_gpu_indiv</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># rank-&gt;GPU perf score</span>
-        <span class="n">res_section_idiv</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="p">{}</span>
-        <span class="p">)</span>  <span class="c1"># section-&gt;(rank-&gt;section perf score)</span>
-        <span class="n">res_gpu_rel</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>  <span class="c1"># rank-&gt;GPU perf score</span>
-        <span class="n">res_section_rel</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">float</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="p">{}</span>
-        <span class="p">)</span>  <span class="c1"># section-&gt;(rank-&gt;section perf score)</span>
 
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">:</span>
-            <span class="n">gathered_scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_gather_results_on_rank0</span><span class="p">(</span>
-                <span class="n">gpu_individual_score</span><span class="p">,</span>
-                <span class="n">sections_individual_scores</span><span class="p">,</span>
-                <span class="n">gpu_relative_score</span><span class="p">,</span>
-                <span class="n">sections_relative_scores</span><span class="p">,</span>
+            <span class="n">individual_by_rank</span><span class="p">,</span> <span class="n">relative_by_rank</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_gather_results_on_rank0</span><span class="p">(</span>
+                <span class="n">individual</span><span class="p">,</span> <span class="n">relative</span>
             <span class="p">)</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
-                <span class="p">(</span>
-                    <span class="n">res_gpu_indiv</span><span class="p">,</span>
-                    <span class="n">res_section_idiv</span><span class="p">,</span>
-                    <span class="n">res_gpu_rel</span><span class="p">,</span>
-                    <span class="n">res_section_rel</span><span class="p">,</span>
-                <span class="p">)</span> <span class="o">=</span> <span class="n">gathered_scores</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">None</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># convert local rank scores to rank-&gt;score format</span>
-            <span class="c1"># and local section scores from name-&gt;score to name-&gt;rank-&gt;score</span>
-            <span class="c1"># for consitency with the gather_on_rank0=True case.</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_indiv_scores</span><span class="p">:</span>
-                <span class="n">res_gpu_indiv</span> <span class="o">=</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">gpu_individual_score</span><span class="p">}</span>
-                <span class="n">res_section_idiv</span> <span class="o">=</span> <span class="p">{</span>
-                    <span class="n">k</span><span class="p">:</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">v</span><span class="p">}</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">sections_individual_scores</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
-                <span class="p">}</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_computing_rel_scores</span><span class="p">:</span>
-                <span class="n">res_gpu_rel</span> <span class="o">=</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">gpu_relative_score</span><span class="p">}</span>
-                <span class="n">res_section_rel</span> <span class="o">=</span> <span class="p">{</span><span class="n">k</span><span class="p">:</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">v</span><span class="p">}</span> <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="n">sections_relative_scores</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+            <span class="n">individual_by_rank</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">score</span><span class="p">}</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">score</span> <span class="ow">in</span> <span class="n">individual</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
+            <span class="n">relative_by_rank</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span><span class="p">:</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">:</span> <span class="n">score</span><span class="p">}</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">score</span> <span class="ow">in</span> <span class="n">relative</span><span class="o">.</span><span class="n">items</span><span class="p">()}</span>
 
-        <span class="n">report_stop</span> <span class="o">=</span> <span class="n">time</span><span class="o">.</span><span class="n">perf_counter_ns</span><span class="p">()</span>
-        <span class="n">report_elapsed</span> <span class="o">=</span> <span class="p">(</span><span class="n">report_stop</span> <span class="o">-</span> <span class="n">report_start</span><span class="p">)</span> <span class="o">*</span> <span class="mf">1e-6</span>
-
-        <span class="n">report_params</span> <span class="o">=</span> <span class="p">{</span>
-            <span class="s1">'gpu_relative_perf_scores'</span><span class="p">:</span> <span class="n">res_gpu_rel</span><span class="p">,</span>
-            <span class="s1">'section_relative_perf_scores'</span><span class="p">:</span> <span class="n">res_section_rel</span><span class="p">,</span>
-            <span class="s1">'gpu_individual_perf_scores'</span><span class="p">:</span> <span class="n">res_gpu_indiv</span><span class="p">,</span>
-            <span class="s1">'section_individual_perf_scores'</span><span class="p">:</span> <span class="n">res_section_idiv</span><span class="p">,</span>
-            <span class="s1">'rank_to_node'</span><span class="p">:</span> <span class="nb">dict</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">rank_to_node</span><span class="p">),</span>
-            <span class="s1">'local_section_summaries'</span><span class="p">:</span> <span class="n">section_summaries</span><span class="p">,</span>
-            <span class="s1">'local_kernel_summaries'</span><span class="p">:</span> <span class="n">kernel_summaries</span><span class="p">,</span>
-            <span class="s1">'generate_report_elapsed_time'</span><span class="p">:</span> <span class="n">report_elapsed</span><span class="p">,</span>
-            <span class="s1">'gather_on_rank0'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">,</span>
-            <span class="s1">'rank'</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">,</span>
-        <span class="p">}</span>
-
-        <span class="n">report</span> <span class="o">=</span> <span class="n">Report</span><span class="p">(</span><span class="o">**</span><span class="n">report_params</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">:</span>
-            <span class="k">return</span> <span class="n">report</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">rank</span> <span class="o">==</span> <span class="mi">0</span> <span class="k">else</span> <span class="kc">None</span>
-
-        <span class="c1"># otherwise, report scores for each rank separately</span>
-        <span class="k">return</span> <span class="n">report</span></div>
+        <span class="k">return</span> <span class="n">Report</span><span class="p">(</span>
+            <span class="n">section_relative_perf_scores</span><span class="o">=</span><span class="n">relative_by_rank</span><span class="p">,</span>
+            <span class="n">section_individual_perf_scores</span><span class="o">=</span><span class="n">individual_by_rank</span><span class="p">,</span>
+            <span class="n">local_section_summaries</span><span class="o">=</span><span class="n">section_summaries</span><span class="p">,</span>
+            <span class="n">rank_to_node</span><span class="o">=</span><span class="nb">dict</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">rank_to_node</span><span class="p">),</span>
+            <span class="n">rank</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rank</span><span class="p">,</span>
+            <span class="n">gather_on_rank0</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">gather_on_rank0</span><span class="p">,</span>
+            <span class="n">generate_report_elapsed_time</span><span class="o">=</span><span class="p">(</span><span class="n">time</span><span class="o">.</span><span class="n">perf_counter_ns</span><span class="p">()</span> <span class="o">-</span> <span class="n">report_start</span><span class="p">)</span> <span class="o">*</span> <span class="mf">1e-6</span><span class="p">,</span>
+        <span class="p">)</span></div>
 </div>
 
 </pre></div>

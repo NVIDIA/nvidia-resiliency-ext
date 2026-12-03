@@ -206,6 +206,12 @@ writer no longer forks child processes. Passing <code class="docutils literal no
 <section id="removals">
 <h3>Removals<a class="headerlink" href="#removals" title="Link to this heading"></a></h3>
 <ul class="simple">
+<li><p>Removed CUPTI kernel profiling and its native extension from the NVRx straggler
+detector. Use <code class="docutils literal notranslate"><span class="pre">section_relative_perf_scores</span></code> and <code class="docutils literal notranslate"><span class="pre">section_individual_perf_scores</span></code>
+for host wall-clock comparisons. GPU scores, kernel summaries and GPU threshold
+arguments have been removed. Omit <code class="docutils literal notranslate"><span class="pre">profile_cuda</span></code> on sections and callable wrappers
+(explicit <code class="docutils literal notranslate"><span class="pre">False</span></code> still works). Pass section thresholds by keyword to
+<code class="docutils literal notranslate"><span class="pre">identify_stragglers()</span></code>. <a class="reference internal" href="straggler_det/usage_guide.html"><span class="std std-doc">Straggler usage guide</span></a></p></li>
 <li><p>Removed the standalone <code class="docutils literal notranslate"><span class="pre">nvrx_watch</span></code> Slurm monitoring example. If a cron job
 runs <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">nvrx_watch</span></code> from this checkout, retire or update that entry
 before upgrading.</p></li>

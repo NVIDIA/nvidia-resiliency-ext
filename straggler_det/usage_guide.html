@@ -99,50 +99,22 @@
 <h1>Usage guide<a class="headerlink" href="#usage-guide" title="Link to this heading"></a></h1>
 <section id="design-overview">
 <h2>Design Overview<a class="headerlink" href="#design-overview" title="Link to this heading"></a></h2>
-<p>Package users can mark sections of their code as “straggler detection sections”.
-Timing information is collected for such sections, which includes CPU (wall-clock) time spent in the section.
-Additionally, CUDA kernels launched in the detection sections can be benchmarked.</p>
-<dl class="simple">
-<dt>Based on the timings collected, the following performance scores are computed:</dt><dd><ul class="simple">
-<li><p>For each detection section, there is a per-rank performance score based on the measured CPU wall-clock time spent in the section.</p></li>
-<li><p>[Optionally] All CUDA kernel timing information from all monitored sections is aggregated into a single per-rank GPU performance score.</p></li>
+<p>Mark a section of a PyTorch workload to measure its elapsed wall-clock time on
+each rank. This includes time spent waiting on the host. Asynchronously launched
+device work can continue after the section exits.</p>
+<p>The detector reports two performance scores per section:</p>
+<ul class="simple">
+<li><p><strong>Relative:</strong> the fastest rank’s median duration divided by this rank’s median
+duration in the current reporting window. The section must have samples on
+every rank for a relative comparison.</p></li>
+<li><p><strong>Individual:</strong> this rank’s best median duration across reporting windows
+divided by its median duration in the current window.</p></li>
 </ul>
-</dd>
-</dl>
-<p>Performance scores are scalar values from 0.0 (worst) to 1.0 (best), reflecting each rank’s performance.
-A performance score can be interpreted as the ratio of current performance to reference performance.</p>
-<dl class="simple">
-<dt>Depending on the reference used, there are two types of performance scores:</dt><dd><ul class="simple">
-<li><p>Relative performance score: The best-performing rank in the workload is used as a reference.</p></li>
-<li><p>Individual performance score: The best historical performance of the rank is used as a reference.</p></li>
-</ul>
-</dd>
-<dt>Examples:</dt><dd><ul class="simple">
-<li><p>If the relative performance score is 0.5, it means that a rank is twice as slow as the fastest rank.</p></li>
-<li><p>If the individual performance score is 0.5, it means that a rank is twice as slow as its best performance.</p></li>
-</ul>
-</dd>
-</dl>
-<p>If there are 8 ranks and 2 sections “data_loading” and “fwd” defined, scores might look like this:</p>
-<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Relative section performance scores:
-{
-'data_loading': {0: 0.961, 1: 0.919, 2: 0.941, 3: 0.999, 4: 1.0, 5: 0.847, 6: 0.591, 7: 0.788},
-'fwd': {0: 0.994, 1: 0.949, 2: 0.994, 3: 0.998, 4: 1.0, 5: 0.947, 6: 0.991, 7: 0.988}
-}
-Relative GPU performance scores:
-{
-0: 0.703, 1: 0.978, 2: 0.689, 3: 0.663, 4: 0.673, 5: 0.925, 6: 0.720, 7: 0.737
-}
-
-# NOTE: GPU performance scores are not related to any particular section.
-
-#
-# Individual scores have the same structure as relative scores.
-#
-</pre></div>
-</div>
-<p>If the performance score drops below the specified threshold, the corresponding section or GPU is identified as a straggler.
-To detect the stragglers, users should call the reporting function periodically and check the returned report object for stragglers.</p>
+<p>For example, if a data-loading section takes 20 ms on the fastest rank and
+40 ms on rank 7, rank 7’s relative score is 0.5. By default,
+<code class="docutils literal notranslate"><span class="pre">report.identify_stragglers()</span></code> returns the rank and hostname for scores below
+0.75, grouped by section. Pass <code class="docutils literal notranslate"><span class="pre">section_rel_threshold</span></code> and
+<code class="docutils literal notranslate"><span class="pre">section_indiv_threshold</span></code> by keyword to set different cutoffs.</p>
 </section>
 <section id="usage-overview">
 <h2>Usage Overview<a class="headerlink" href="#usage-overview" title="Link to this heading"></a></h2>
@@ -158,7 +130,6 @@ To detect the stragglers, users should call the reporting function periodically 
 <p class="admonition-title">Note</p>
 <p>If a detection section is monitored for CPU performance, a given section is supposed to run a similar amount of work on all ranks
 (e.g., if a significant amount of additional work was conducted on rank 0, rank 0 would be identified as a straggler).
-Captured CUDA kernels can differ between ranks, but there should be some subset common to all ranks.
 The simplest approach might be to wrap the model’s <code class="docutils literal notranslate"><span class="pre">forward</span></code> call.</p>
 </div>
 <p>Using <code class="docutils literal notranslate"><span class="pre">Detector.detection_section</span></code>:</p>
@@ -173,10 +144,10 @@ The simplest approach might be to wrap the model’s <code class="docutils liter
 
    <span class="o">...</span>
 
-   <span class="k">with</span> <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">detection_section</span><span class="p">(</span><span class="s2">"data_loading"</span><span class="p">,</span> <span class="n">profile_cuda</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
+   <span class="k">with</span> <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">detection_section</span><span class="p">(</span><span class="s2">"data_loading"</span><span class="p">):</span>
       <span class="n">data</span><span class="p">,</span> <span class="n">labels</span> <span class="o">=</span> <span class="n">data_loader</span><span class="o">.</span><span class="n">get_next_batch</span><span class="p">()</span>
 
-   <span class="k">with</span> <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">detection_section</span><span class="p">(</span><span class="s2">"fwd"</span><span class="p">,</span> <span class="n">profile_cuda</span><span class="o">=</span><span class="kc">True</span><span class="p">):</span>
+   <span class="k">with</span> <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">detection_section</span><span class="p">(</span><span class="s2">"fwd"</span><span class="p">):</span>
       <span class="n">out</span> <span class="o">=</span> <span class="n">model</span><span class="p">(</span><span class="n">data</span><span class="p">)</span>
    <span class="o">...</span>
 
@@ -192,7 +163,7 @@ The simplest approach might be to wrap the model’s <code class="docutils liter
 </pre></div>
 </div>
 <p>Using <code class="docutils literal notranslate"><span class="pre">Detector.wrap_callables</span></code>:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.straggler</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">straggler</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.attribution.straggler</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">straggler</span>
 
 <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">initialize</span><span class="p">(</span>
    <span class="n">scores_to_compute</span><span class="o">=</span><span class="p">[</span><span class="s2">"relative_perf_scores"</span><span class="p">,</span> <span class="s2">"individual_perf_scores"</span><span class="p">],</span>
@@ -235,7 +206,7 @@ The report generation will occur <strong>approximately</strong> within each time
 <p class="admonition-title">Note</p>
 <p>Straggler detection might involve inter-rank synchronization and should be invoked with reasonable frequency (e.g., every few minutes).</p>
 </div>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.straggler</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">straggler</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.attribution.straggler</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">straggler</span>
 
 <span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">initialize</span><span class="p">(</span><span class="n">report_time_interval</span><span class="o">=</span><span class="mi">300</span><span class="p">,</span> <span class="o">...</span><span class="p">)</span> <span class="c1"># Report every 5 minutes</span>
 
@@ -260,8 +231,7 @@ The report generation will occur <strong>approximately</strong> within each time
 </section>
 <section id="reducing-the-overhead">
 <h3>Reducing the Overhead<a class="headerlink" href="#reducing-the-overhead" title="Link to this heading"></a></h3>
-<p>CUDA kernel profiling imposes some small step time overhead that depends on the workload but generally is expected to be &lt;1%.
-If needed, the amount of overhead can be reduced with <code class="docutils literal notranslate"><span class="pre">Detector.initialize(profiling_interval=...)</span></code>.
+<p>Use <code class="docutils literal notranslate"><span class="pre">Detector.initialize(profiling_interval=...)</span></code> to sample fewer section entries.
 If <code class="docutils literal notranslate"><span class="pre">profiling_interval</span></code> is &gt; 1, only a fraction of section runs are profiled.</p>
 <dl class="simple">
 <dt><code class="docutils literal notranslate"><span class="pre">Detector.generate_report()</span></code> overhead depends on the <code class="docutils literal notranslate"><span class="pre">Detector.initialize</span></code> parameters:</dt><dd><ul class="simple">
@@ -270,7 +240,7 @@ If <code class="docutils literal notranslate"><span class="pre">profiling_interv
 </ul>
 </dd>
 </dl>
-<p>Hence, the following initialization parameters can be used to avoid any inter-rank synchronization:</p>
+<p>Hence, the following initialization parameters can be used to avoid inter-rank synchronization when calling <code class="docutils literal notranslate"><span class="pre">generate_report()</span></code>:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">straggler</span><span class="o">.</span><span class="n">Detector</span><span class="o">.</span><span class="n">initialize</span><span class="p">(</span>
    <span class="n">scores_to_compute</span><span class="o">=</span><span class="p">[</span><span class="s2">"individual_perf_scores"</span><span class="p">],</span>
    <span class="n">gather_on_rank0</span><span class="o">=</span><span class="kc">False</span> <span class="c1"># each rank will report its own results</span>

@@ -149,6 +149,7 @@
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">multistorageclient</span><span class="w"> </span><span class="kn">import</span> <span class="n">StreamingWriterOptions</span>
 
 <span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
 
@@ -291,6 +292,13 @@
 
 <span class="sd">    Currently, it is assumed that a separate writer is created for each ckpt save</span>
 <span class="sd">    (intermediate state is stored as writer attributes).</span>
+
+<span class="sd">    With ``use_msc=True``, ``msc_writer_options`` (a picklable</span>
+<span class="sd">    ``multistorageclient.StreamingWriterOptions``) is passed to ``msc.open`` for every shard, so</span>
+<span class="sd">    shards stream through a bounded multipart upload instead of being buffered whole. The MSC</span>
+<span class="sd">    profile must use a provider that supports streaming writes: in multi-storage-client 1.6.0, an</span>
+<span class="sd">    S3-compatible provider with the Rust client enabled. Other providers, such as POSIX, raise</span>
+<span class="sd">    ``NotImplementedError`` when the first shard is opened.</span>
 <span class="sd">    """</span>
 
     <span class="c1"># Class-level cache to track identifiers that have been sent to worker across instances</span>
@@ -321,10 +329,22 @@
         <span class="n">is_multiproc_io</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">use_cached_data_structure</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
         <span class="n">use_cpu_shm_for_gpu_tensors</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="n">msc_writer_options</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="s2">"StreamingWriterOptions"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
     <span class="p">):</span>
+        <span class="k">if</span> <span class="n">msc_writer_options</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">use_msc</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s1">'msc_writer_options requires use_msc=True'</span><span class="p">)</span>
+            <span class="kn">import</span><span class="w"> </span><span class="nn">multistorageclient</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">msc</span>
+
+            <span class="c1"># Fail here rather than in the save worker when the installed MSC predates writer_options.</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">msc</span><span class="p">,</span> <span class="s1">'StreamingWriterOptions'</span><span class="p">):</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                    <span class="s1">'msc_writer_options requires a multi-storage-client release with StreamingWriterOptions'</span>
+                <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">checkpoint_dir</span> <span class="o">=</span> <span class="n">path</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">use_msc</span> <span class="o">=</span> <span class="n">use_msc</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">msc_writer_options</span> <span class="o">=</span> <span class="n">msc_writer_options</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">open_file</span> <span class="o">=</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="s2">"open_file"</span><span class="p">,</span> <span class="nb">open</span><span class="p">)</span>  <span class="c1"># for overriding in tests</span>
 
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">(</span><span class="n">path</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span>
@@ -670,6 +690,8 @@
             <span class="kn">import</span><span class="w"> </span><span class="nn">multistorageclient</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">msc</span>
 
             <span class="n">open_file</span> <span class="o">=</span> <span class="n">msc</span><span class="o">.</span><span class="n">open</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">msc_writer_options</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="n">open_file</span> <span class="o">=</span> <span class="n">partial</span><span class="p">(</span><span class="n">msc</span><span class="o">.</span><span class="n">open</span><span class="p">,</span> <span class="n">writer_options</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">msc_writer_options</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
             <span class="n">open_file</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">open_file</span>
 
