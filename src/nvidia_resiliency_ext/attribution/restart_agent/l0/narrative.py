@@ -219,12 +219,52 @@ def build_failure_narrative(
     else:
         status = "not_available"
         identity_kind = "none"
+    sibling = _sibling_evidence_event(bundle)
+    if sibling is not None:
+        # First, because the prompt tells the model to read the narrative
+        # before anything else, and because these lines exist precisely for
+        # the cases where the log's own surfaces are misleading.
+        events = [sibling, *events]
     return {
         "status": status,
         "identity_kind": identity_kind,
         "events": events,
         "known_unknowns": known_unknowns,
     }
+
+
+def _sibling_evidence_event(bundle: L0Bundle) -> dict[str, Any] | None:
+    """Announce lines read from beside the log, before anything from in it.
+
+    Buried at the end of the evidence bundle these went unread: they land
+    after a quarter of a million characters of context windows, by which
+    point the reading has been set by the log's own surfaces - which in these
+    cases are the ones that mislead.
+    """
+
+    appended = bundle.sibling_evidence
+    if not appended:
+        return None
+    lines = [int(item["line"]) for item in appended if item.get("line") is not None]
+    return _event(
+        "sibling_evidence_appended",
+        min(lines) if lines else None,
+        (
+            f"{len(appended)} line(s) read from files written beside this log - the"
+            " scheduler's or the launcher's own output - are appended at the end of"
+            " the source view, in evidence_bundle.sibling_evidence. They are not in"
+            " this log's chronology: order them by their own timestamps. They are"
+            " present because a process the kernel or the scheduler killed writes"
+            " nothing, so what this log does end with is the teardown that followed."
+        ),
+        line_references=lines,
+        # No object reference: the narrative reference checker resolves line
+        # numbers and named objects, and a collection name is neither, so
+        # emitting one marked every view carrying sibling evidence as having
+        # failed its integrity check.
+        occurrence_count=len(appended),
+        line_samples=lines,
+    )
 
 
 def build_decision_evidence_view(decision_evidence: DecisionEvidence) -> dict[str, Any]:
