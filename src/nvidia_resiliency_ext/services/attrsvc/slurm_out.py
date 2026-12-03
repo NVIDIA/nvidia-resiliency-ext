@@ -12,7 +12,6 @@ so that a probe is only the pattern it looks for.
 
 from __future__ import annotations
 
-import datetime
 import logging
 import os
 import re
@@ -28,10 +27,6 @@ logger = logging.getLogger(__name__)
 #: experiment.
 _OUTPUT_NAME_RE_TEMPLATE = r"^slurm-{job}(?:_(?P<task>\d+))?\.out$"
 
-#: The step's closing marker carries a full timestamp, which is what places
-#: the output in a cycle. The OOM and cancellation markers beside it carry
-#: either a year-less timestamp or none at all.
-_STEP_CLOSED_RE = re.compile(r"CANCELLED AT (?P<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 
 #: Batch outputs for these runs are kilobytes. A larger one is skipped rather
 #: than partially scanned, so a reported line number is always a real one.
@@ -55,21 +50,22 @@ class BatchOutput:
 
     @property
     def closed_at(self) -> float | None:
-        """When the step this output belongs to ended, or ``None``.
+        """When this output was last written, or ``None``.
 
-        The step's closing marker is preferred over the file's modification
-        time, because a copied or restored directory keeps the marker and
-        loses the mtime.
+        The modification time, not the closing marker inside the file. The
+        marker carries no UTC offset, and the cycle bounds it is compared
+        against are instants, so reading it in the reader's own timezone put
+        it hours from them: inside a container, which runs UTC, every record
+        belonged to no cycle at all. Slurm writes the marker and closes the
+        file in the same breath, so the two agree to the second on every run
+        checked.
+
+        The cost is a tree whose files were copied without their timestamps.
+        There the records fall outside the cycle and are dropped, which is the
+        safe direction: no evidence rather than evidence placed in the wrong
+        cycle.
         """
 
-        match = _STEP_CLOSED_RE.search(self.text)
-        if match is not None:
-            try:
-                return datetime.datetime.strptime(
-                    match.group("iso"), "%Y-%m-%dT%H:%M:%S"
-                ).timestamp()
-            except ValueError:
-                pass
         try:
             return os.path.getmtime(self.path)
         except OSError:

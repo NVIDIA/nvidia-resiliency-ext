@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
+import time
 
 import pytest
 
@@ -92,10 +94,47 @@ def experiment(tmp_path):
 
 
 def _cycle_log(logs, cycle: int, *, mtime: float) -> str:
+    """One cycle log, with the bounds the launcher records beside it.
+
+    A cycle is placed by what the launcher wrote in cycle_infos, so a fixture
+    without one describes a run that cannot happen: of 1444 cycle logs on one
+    cluster, every one that had scheduler evidence had its bounds recorded.
+    """
+
     path = logs / f"run_{JOB}_date_26-09-15_time_18-12-35_cycle{cycle}.log"
     path.write_text(APP_LOG_TAIL)
     os.utime(path, (mtime, mtime))
+
+    infos = logs.parent / "nvrx" / JOB / "cycle_infos"
+    infos.mkdir(parents=True, exist_ok=True)
+    # A cycle begins when the one before it ended, so cycles written close
+    # together abut rather than overlap, the way the launcher records them.
+    started = max([mtime - CYCLE, *(end for end in _recorded_ends(infos) if end <= mtime)])
+    (infos / f"cycle_info.{JOB}.0.{cycle}").write_text(
+        json.dumps(
+            {
+                "job_id": JOB,
+                "cycle_number": cycle,
+                "cycle_start_time": _utc(started),
+                "cycle_end_time": _utc(mtime),
+                "cycle_log_file": str(path),
+            }
+        )
+    )
     return str(path)
+
+
+def _recorded_ends(infos) -> list[float]:
+    return [
+        datetime.datetime.strptime(
+            json.loads(info.read_text())["cycle_end_time"], "%Y-%m-%dT%H:%M:%S.%f%z"
+        ).timestamp()
+        for info in infos.iterdir()
+    ]
+
+
+def _utc(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(epoch))
 
 
 def _batch_output(
@@ -308,17 +347,16 @@ def test_evidence_with_no_lines_renders_nothing():
     assert SiblingEvidence(heading="h", lines=()).rendered() == ()
 
 
-def test_the_step_marker_is_preferred_over_a_rewritten_mtime(experiment):
-    _, logs, slurm_out = experiment
-    _cycle_log(logs, 0, mtime=BASE)
-    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
-    # A copied or restored directory keeps the marker and loses the mtime.
-    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100, mtime=BASE + 10 * CYCLE)
+def test_the_mtime_places_the_record_rather_than_the_marker_inside_it(experiment):
+    """The closing marker carries no offset, so it is not what places a record.
 
-    assert host_oom.host_oom_evidence(cycle) is not None
+    Reading it meant reading a bare local timestamp against cycle bounds that
+    are instants; in a container, which runs UTC, that put every record hours
+    from the cycle it belonged to. Slurm writes the marker and closes the file
+    in the same breath, so the mtime says the same thing and says it as an
+    instant.
+    """
 
-
-def test_without_a_marker_the_mtime_places_the_record(experiment):
     _, logs, slurm_out = experiment
     _cycle_log(logs, 0, mtime=BASE)
     cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
@@ -332,6 +370,23 @@ def test_without_a_marker_the_mtime_places_the_record(experiment):
     )
 
     assert host_oom.host_oom_evidence(cycle) is not None
+
+
+def test_a_tree_copied_without_its_timestamps_keeps_its_record_unplaced(experiment):
+    """What the mtime costs, and the direction the cost falls in.
+
+    A restored or copied directory loses the times its files were written and
+    keeps the marker. The record is then dropped rather than attributed to
+    whichever cycle the copy happens to land in, which is the safe direction:
+    no evidence beats evidence placed in the wrong cycle.
+    """
+
+    _, logs, slurm_out = experiment
+    _cycle_log(logs, 0, mtime=BASE)
+    cycle = _cycle_log(logs, 1, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100, mtime=BASE + 10 * CYCLE)
+
+    assert host_oom.host_oom_evidence(cycle) is None
 
 
 def test_an_oversized_batch_output_is_skipped_rather_than_half_read(experiment, monkeypatch):

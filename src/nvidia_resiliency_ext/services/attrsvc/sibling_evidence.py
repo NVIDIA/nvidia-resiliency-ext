@@ -44,16 +44,9 @@ logger = logging.getLogger(__name__)
 #: which run and which attempt it is looking at comes from this name.
 _CYCLE_LOG_RE = re.compile(r"^(?P<stem>.+_(?P<job>\d{4,})_date_.+)_cycle(?P<cycle>\d+)\.log$")
 
-#: A record further than this from every cycle of the job belongs to none of
-#: them, and guessing is worse than missing it. Only used when the launcher
-#: did not record the cycle's own bounds, where the ending has to be inferred
-#: from when the log stopped being written and the margin has to cover the
-#: distance between the two.
-MAX_CYCLE_SPAN_SECONDS = 3600.0
-
 #: How far outside a recorded cycle a record can still belong to it. The
 #: scheduler writes its kill as the step dies, which is seconds either side of
-#: the moment the launcher closes the cycle, not an hour.
+#: the moment the launcher closes the cycle.
 RECORDED_CYCLE_SLACK_SECONDS = 120.0
 
 #: ``cycle_info.<job>.<attempt>.<cycle>``, written by the launcher beside its
@@ -85,47 +78,28 @@ class CycleClaim:
     2 and dies of something else on cycle 3 must not have both cycles called
     host OOM.
 
-    What places it is the moment each cycle's log stopped being written. A
-    record goes to the cycle whose log stopped nearest to it, because the two
-    are written by the same ending: the scheduler records the kill as the step
-    dies, sometimes a minute or two ahead of the log's last teardown line,
-    sometimes seconds behind it. Nearest rather than a window on either side,
-    because cycles can end seconds apart - two ended 43s apart on the run this
-    was corrected against - and fixed windows around each of them overlap.
+    What places it is the span the launcher recorded for the cycle, widened a
+    little at each end: the scheduler writes its kill as the step dies, which
+    is seconds either side of the moment the launcher opens or closes a cycle.
+    The widening stops halfway to the neighbouring cycle, so that two cycles
+    ending close together - two ended 43s apart on the run this was corrected
+    against - never both claim the same record.
     """
 
-    #: When this cycle's log stopped being written, or the end the launcher
-    #: recorded for it when there is one.
+    #: When the launcher recorded this cycle starting and ending, as instants.
+    start: float
     end: float
-    #: When every cycle of this job stopped, including this one.
-    cycle_ends: tuple[float, ...]
-    #: When the launcher recorded this cycle starting, when it recorded one.
-    #: Present only for ``recorded`` claims.
-    start: float | None = None
-
-    @property
-    def recorded(self) -> bool:
-        """Whether the launcher's own bounds are being used."""
-
-        return self.start is not None
+    #: The widened span actually claimed, which is the above plus the margin
+    #: that fits between this cycle and its neighbours.
+    earliest: float
+    latest: float
 
     def claims(self, when: float) -> bool:
+        """Whether a record from a job-wide file belongs to this cycle."""
+
         if when is None:
             return False
-        if self.start is not None:
-            # The bounds are the launcher's own, so membership is a question
-            # rather than a guess: inside them, or close enough outside that
-            # the scheduler wrote it as the same ending.
-            return (
-                self.start - RECORDED_CYCLE_SLACK_SECONDS
-                <= when
-                <= self.end + RECORDED_CYCLE_SLACK_SECONDS
-            )
-        if abs(when - self.end) > MAX_CYCLE_SPAN_SECONDS:
-            return False
-        # Ties go to the earlier cycle, so exactly one cycle claims a record.
-        nearest = min(self.cycle_ends, key=lambda end: (abs(when - end), end))
-        return nearest == self.end
+        return self.earliest <= when <= self.latest
 
 
 def _cycle_info_dir(log_path: str, job_id: str) -> str:
@@ -155,26 +129,21 @@ def _instant(stamp: object) -> float | None:
     return parsed.timestamp()
 
 
-def recorded_cycle_claim(log_path: str) -> CycleClaim | None:
-    """The bounds the launcher recorded for this cycle, when it recorded them.
+def _recorded_spans(log_path: str, job_id: str) -> dict[int, tuple[float, float]]:
+    """Every cycle of this job the launcher recorded bounds for.
 
-    Reviewed into existence: the launcher already writes the cycle's start and
-    end, so inferring them from when a file was last written was guessing at
-    something already known.
+    A cycle can be recorded more than once, because an attempt that fails
+    early is retried under the same cycle number. The longest-running one is
+    the attempt that got far enough to produce the evidence being placed.
     """
 
-    job_id = cycle_job_id(log_path)
-    cycle_id = cycle_number(log_path)
-    if job_id is None or cycle_id is None:
-        return None
     directory = _cycle_info_dir(log_path, job_id)
     try:
         names = os.listdir(directory)
     except OSError:
-        return None
+        return {}
 
-    ends: list[float] = []
-    mine: tuple[float, float] | None = None
+    spans: dict[int, tuple[float, float]] = {}
     for name in names:
         match = _CYCLE_INFO_RE.match(name)
         if match is None or match.group("job") != job_id:
@@ -186,48 +155,46 @@ def recorded_cycle_claim(log_path: str) -> CycleClaim | None:
             continue
         start = _instant(payload.get("cycle_start_time"))
         end = _instant(payload.get("cycle_end_time"))
-        if end is None:
+        if start is None or end is None or end < start:
             continue
-        ends.append(end)
-        if int(match.group("cycle")) == cycle_id and start is not None:
-            # A cycle can be retried, so take the attempt that ran longest
-            # rather than whichever file the directory listed first.
-            if mine is None or (end - start) > (mine[1] - mine[0]):
-                mine = (start, end)
-    if mine is None:
-        return None
-    return CycleClaim(end=mine[1], cycle_ends=tuple(sorted(ends)), start=mine[0])
+        number = int(match.group("cycle"))
+        known = spans.get(number)
+        if known is None or (end - start) > (known[1] - known[0]):
+            spans[number] = (start, end)
+    return spans
 
 
 def cycle_claim(log_path: str) -> CycleClaim | None:
-    """What this cycle's log can claim from the files beside it."""
+    """The bounds the launcher recorded for this cycle.
 
-    recorded = recorded_cycle_claim(log_path)
-    if recorded is not None:
-        return recorded
+    The launcher writes the cycle's start and end beside its logs, so nothing
+    here has to be inferred from when a file was last written. Every cycle log
+    that has scheduler evidence to find has them: of 1444 cycle logs on one
+    cluster, 59 had none, and not one of those 59 had a batch output.
+    """
 
-    try:
-        end = os.path.getmtime(log_path)
-    except OSError:
+    job_id = cycle_job_id(log_path)
+    cycle_id = cycle_number(log_path)
+    if job_id is None or cycle_id is None:
+        return None
+    spans = _recorded_spans(log_path, job_id)
+    mine = spans.get(cycle_id)
+    if mine is None:
         return None
 
-    ends = {end}
-    match = _CYCLE_LOG_RE.match(os.path.basename(log_path))
-    if match is not None:
-        sibling_re = re.compile(rf"^{re.escape(match.group('stem'))}_cycle\d+\.log$")
-        directory = os.path.dirname(os.path.abspath(log_path))
-        try:
-            names = os.listdir(directory)
-        except OSError:
-            names = []
-        for name in names:
-            if not sibling_re.match(name):
-                continue
-            try:
-                ends.add(os.path.getmtime(os.path.join(directory, name)))
-            except OSError:
-                continue
-    return CycleClaim(end=end, cycle_ends=tuple(sorted(ends)))
+    start, end = mine
+    earliest = start - RECORDED_CYCLE_SLACK_SECONDS
+    latest = end + RECORDED_CYCLE_SLACK_SECONDS
+    for number, (other_start, other_end) in spans.items():
+        if number == cycle_id:
+            continue
+        # Halfway into the gap, so neither side of a pair of cycles that
+        # ended seconds apart reaches a record that belongs to the other.
+        if other_end <= start:
+            earliest = max(earliest, (other_end + start) / 2)
+        if other_start >= end:
+            latest = min(latest, (end + other_start) / 2)
+    return CycleClaim(start=start, end=end, earliest=earliest, latest=latest)
 
 
 @dataclass(frozen=True)
