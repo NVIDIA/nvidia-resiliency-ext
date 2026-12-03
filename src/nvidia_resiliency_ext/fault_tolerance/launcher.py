@@ -115,6 +115,7 @@ from nvidia_resiliency_ext.fault_tolerance.data import (
 )
 from nvidia_resiliency_ext.fault_tolerance.launcher_error_reporting import launcher_error_reporter
 from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import PipeBasedLogsSpecs
+from nvidia_resiliency_ext.fault_tolerance.process_failure_patch import apply_process_failure_patch
 from nvidia_resiliency_ext.fault_tolerance.progress_tracker import TrainingProgressTracker
 from nvidia_resiliency_ext.fault_tolerance.rank_monitor_server import RankMonitorServer
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import rdzv_config_get_as_bool
@@ -3895,6 +3896,8 @@ def run(args):
 
     # Register the barrier-based FT rendezvous implementation.
     _register_ft_rdzv_handler()
+    # A worker that dies while writing its error file must not crash the launcher.
+    apply_process_failure_patch()
     ft_hc_endpoint = getattr(args, "ft_node_health_check_endpoint", None)
     # Initialize NodeHealthCheck singleton at launcher start
     init_node_health_check(ft_hc_endpoint)
