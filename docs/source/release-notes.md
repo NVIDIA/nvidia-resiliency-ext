@@ -51,6 +51,13 @@ NVIDIA Resiliency Extension is a Python package for framework developers and use
 
 ### Removals
 
+- Removed CUPTI kernel profiling and its native extension from the NVRx straggler
+  detector. Use `section_relative_perf_scores` and `section_individual_perf_scores`
+  for host wall-clock comparisons. GPU scores, kernel summaries and GPU threshold
+  arguments have been removed. Omit `profile_cuda` on sections and callable wrappers
+  (explicit `False` still works). Pass section thresholds by keyword to
+  `identify_stragglers()`. [Straggler usage guide](straggler_det/usage_guide.rst)
+
 - Removed the standalone `nvrx_watch` Slurm monitoring example. If a cron job
   runs `python -m nvrx_watch` from this checkout, retire or update that entry
   before upgrading.

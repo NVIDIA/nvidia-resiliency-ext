@@ -25,7 +25,6 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Union
 
 import torch
 
-from .cupti import CuptiManager
 from .interval_tracker import ReportIntervalTracker
 from .reporting import ReportGenerator
 from .statistics import Statistic
@@ -69,9 +68,6 @@ class CustomSection:
 
     Each section has CPU execution time computed.
 
-    If CUDA profiling is enabled for the section, kernels launched in
-    the section will be profiled with CUPTI. All kernel profiling
-    results are collected by the CUPTI extension.
     """
 
     name: str
@@ -95,7 +91,6 @@ class Detector:
         profiling_interval (int, optional): Profile each `profiling_interval`-th section entry. Defaults to 1.
         report_time_interval(float, optional): Interval in seconds for generate_report_if_interval_elapsed. Defaults to 60.
         custom_sections (dict): Dict for recording CustomSection objects.
-        cupti_manager (CuptiManager): CuptiManager is used for usage and managing of CUPTI methods, timing statistics calculation.
         reporter (ReportGenerator): ReportGenerator is used with result parsing and performance scoring algorithms.
         report_interval_tracker (ReportIntervalTracker): ReportIntervalTracker is used to synchronize report_time_interval between ranks.
         original_callables (dict, optional) Dict for restoring callable objects after wrapping them for profiling.
@@ -107,7 +102,6 @@ class Detector:
     profiling_interval: int
     report_time_interval: float
     custom_sections: Dict[str, CustomSection]
-    cupti_manager: CuptiManager
     reporter: ReportGenerator
     report_interval_tracker: ReportIntervalTracker
     original_callables: Optional[Dict[CallableId, Any]]
@@ -144,8 +138,6 @@ class Detector:
         cls.gather_on_rank0 = gather_on_rank0
         cls.profiling_interval = profiling_interval
         cls.custom_sections = {}
-        cls.cupti_manager = CuptiManager(statsMaxLenPerKernel=8 * 1024)
-        cls.cupti_manager.initialize()
         cls.reporter = ReportGenerator(
             scores_to_compute=cls.scores_to_compute,
             gather_on_rank0=gather_on_rank0,
@@ -163,9 +155,7 @@ class Detector:
     @classmethod
     def shutdown(cls):
         """Shutdown Detector."""
-        cls.cupti_manager.shutdown()
         cls.restore_original_callables()
-        cls.cupti_manager = None
         cls.initialized = False
 
     @classmethod
@@ -197,29 +187,6 @@ class Detector:
         return section_summaries
 
     @classmethod
-    def _get_kernel_summaries(cls):
-        """Get statistics related to captured CUDA kernels.
-
-        These are actually computed by the CUPTI extension.
-
-        Returns:
-            Composite kernel name (with grid and block size included) to the statistics mapping
-        """
-        kernel_summaries = {}
-        prof_results = cls.cupti_manager.get_results()
-        for key, kernel_stats in prof_results.items():
-            stats = {
-                Statistic.MIN: kernel_stats.min,
-                Statistic.MAX: kernel_stats.max,
-                Statistic.MED: kernel_stats.median,
-                Statistic.AVG: kernel_stats.avg,
-                Statistic.STD: kernel_stats.stddev,
-                Statistic.NUM: kernel_stats.num_calls,
-            }
-            kernel_summaries[key] = stats
-        return kernel_summaries
-
-    @classmethod
     def _reset_sections_elapseds(cls):
         for section in cls.custom_sections.values():
             section.cpu_elapsed_times.clear()
@@ -230,16 +197,9 @@ class Detector:
         results."""
         assert cls.initialized
 
-        # ensure all CUDA kernels are completed
-        torch.cuda.synchronize()
-
         section_summaries = cls._get_section_summaries()
-        kernel_summaries = cls._get_kernel_summaries()
-
-        report = cls.reporter.generate_report(section_summaries, kernel_summaries)
-
+        report = cls.reporter.generate_report(section_summaries)
         cls._reset_sections_elapseds()
-        cls.cupti_manager.reset_results()
 
         return report
 
@@ -289,7 +249,7 @@ class Detector:
     def detection_section(
         cls,
         name: Optional[str] = None,
-        profile_cuda: bool = True,
+        profile_cuda: bool = False,
     ):
         """Context manager for monitoring user defined sections of code.
 
@@ -300,12 +260,14 @@ class Detector:
             name (str, optional): Section name used for the reporting. Must be unique per user code.
                 Defaults to None, in which case the `detection_section` entry location (`with ...`)
                 (file path and line) is used as a section name.
-            profile_cuda (bool, optional): If true, CUDA kernels launched under this section will
-                be captured and used to compute rank "GPU performance score". Defaults to True.
+            profile_cuda: Only False is supported. Section timing uses the host clock.
         """
 
         if not cls.initialized:
             raise RuntimeError("Detector is not initialized.")
+
+        if profile_cuda:
+            raise ValueError("CUDA kernel profiling has been removed. Omit profile_cuda.")
 
         section_location = Detector._get_this_context_block_location()
         if name is None:
@@ -327,39 +289,21 @@ class Detector:
         section.total_entry_cnt += 1
 
         if profile_this_entry:
-
-            if profile_cuda:
-                cls.cupti_manager.start_profiling()
-            cpu_time_start = time.perf_counter_ns()
-
-            try:
-                yield
-            except:
-                if profile_cuda:
-                    cls.cupti_manager.stop_profiling()
-                raise
-            cpu_time_stop = time.perf_counter_ns()
-            cpu_elapsed_time = (cpu_time_stop - cpu_time_start) * 1e-6
-            section.cpu_elapsed_times.append(cpu_elapsed_time)
-            if profile_cuda:
-                cls.cupti_manager.stop_profiling()
-                # CUPTI resuls are collected by the C++ extension
+            start = time.perf_counter_ns()
+            yield
+            section.cpu_elapsed_times.append((time.perf_counter_ns() - start) * 1e-6)
         else:
-            yield  # if no need to profile this entry
+            yield
 
     @classmethod
     def _build_wrapper(
         cls,
         fn,
         callable_id,
-        profile_cuda: bool = True,
     ):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            with cls.detection_section(
-                name=str(callable_id),
-                profile_cuda=profile_cuda,
-            ):
+            with cls.detection_section(name=str(callable_id)):
                 return fn(*args, **kwargs)
 
         return wrapper
@@ -368,7 +312,7 @@ class Detector:
     def wrap_callables(
         cls,
         callable_ids: List[CallableId],
-        profile_cuda: bool = True,
+        profile_cuda: bool = False,
     ):
         """
         Each time `fn` (where `fn = getattr(callable_id.obj, callable_id.name)`) is called, the following will occur:
@@ -382,20 +326,16 @@ class Detector:
             callable_ids (List[CallableId]):
                 A list of callables to wrap with the detection context.
 
-            profile_cuda (bool, optional):
-                If `True`, CUDA kernels launched under this section will be captured
-                and used to compute the rank's "GPU performance score". Defaults to `True`.
+            profile_cuda: Only False is supported. Section timing uses the host clock.
         """
+        if profile_cuda:
+            raise ValueError("CUDA kernel profiling has been removed. Omit profile_cuda.")
 
         cls.original_callables = {}
         for callable_id in callable_ids:
             original = getattr(callable_id.obj, callable_id.name)
             cls.original_callables[callable_id] = original
-            wrapped = cls._build_wrapper(
-                original,
-                callable_id,
-                profile_cuda=profile_cuda,
-            )
+            wrapped = cls._build_wrapper(original, callable_id)
             setattr(callable_id.obj, callable_id.name, wrapped)
 
     @classmethod

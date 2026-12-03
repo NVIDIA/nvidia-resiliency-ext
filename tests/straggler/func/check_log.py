@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import argparse
-import re
 
 
 def cmd_num_reports(log_file_lines, args):
@@ -24,31 +23,6 @@ def cmd_num_reports(log_file_lines, args):
         raise ValueError(
             f"Invalid number of reports: {num_reports}. Valid range is from {args.min} to {args.max}."
         )
-
-
-def _check_gpu_stragglers(log_file_lines, pattern, expected_stragglers):
-    found_stragglers = set()
-    for ln in log_file_lines:
-        match = pattern.search(ln)
-        if match:
-            rank_value = int(match.group(1))
-            found_stragglers.add(rank_value)
-    if found_stragglers != expected_stragglers:
-        raise ValueError(
-            f"Invalid relative GPU stragglers. Found: {found_stragglers}. Expected: {expected_stragglers}."
-        )
-
-
-def cmd_relative_gpu_stragglers(log_file_lines, args):
-    pattern = re.compile(r'DETECTED RELATIVE STRAGGLER GPU RANK=(\d+)')
-    expected_stragglers = set(args.ranks)
-    _check_gpu_stragglers(log_file_lines, pattern, expected_stragglers)
-
-
-def cmd_individual_gpu_stragglers(log_file_lines, args):
-    pattern = re.compile(r'DETECTED INDIVIDUAL STRAGGLER GPU RANK=(\d+)')
-    expected_stragglers = set(args.ranks)
-    _check_gpu_stragglers(log_file_lines, pattern, expected_stragglers)
 
 
 def read_log_file(log_file):
@@ -74,14 +48,6 @@ def main():
     subp1.add_argument('--min', type=int)
     subp1.add_argument('--max', type=int)
     subp1.set_defaults(func=cmd_num_reports)
-
-    subp2 = subparsers.add_parser('relative_gpu_stragglers', help='Relative GPU stragglers.')
-    subp2.add_argument('--ranks', type=int, nargs='*', default=set())
-    subp2.set_defaults(func=cmd_relative_gpu_stragglers)
-
-    subp3 = subparsers.add_parser('individual_gpu_stragglers', help='Individual GPU stragglers.')
-    subp3.add_argument('--ranks', type=int, nargs='*', default=set())
-    subp3.set_defaults(func=cmd_individual_gpu_stragglers)
 
     args = parser.parse_args()
 

@@ -41,7 +41,7 @@ jobs:
       matrix:
         container:
           - 'ghcr.io/nvidia/nvidia-resiliency-ext/builder_amd64:cuda-13.0-devel-ubuntu24.04-py3.12-py3.14'
-        test_type: ['fault_tolerance', 'checkpointing_cpu']
+        test_type: ['fault_tolerance', 'checkpointing_cpu', 'straggler']
     container:
       image: ${{ matrix.container }}
     env:
@@ -66,13 +66,7 @@ jobs:
         shell: bash
         run: |
           if [[ "${{ matrix.test_type }}" == "straggler" ]]; then
-              STRAGGLER_DET_CPU_TESTS_PATTERN="test_all_gather_object_calls_num \
-              or test_fail_if_not_initialized \
-              or test_individual_gpu_scores_one_rank \
-              or test_relative_gpu_scores_ \
-              or test_name_mapper_ \
-              or test_relative_gpu_scores_"
-              "$PYTHON" -m pytest -s -vvv tests/straggler/unit/ -k "${STRAGGLER_DET_CPU_TESTS_PATTERN}"
+              "$PYTHON" -m pytest -v tests/straggler/unit/
           elif [[ "${{ matrix.test_type }}" == "fault_tolerance" ]]; then
               "$PYTHON" -m pytest -s -vvv ./tests/fault_tolerance/unit/
           elif [[ "${{ matrix.test_type }}" == "checkpointing_cpu" ]]; then
