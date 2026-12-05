@@ -182,6 +182,20 @@ def parse_restart_agent_config(
         _optional_mapping(payload, "policy_contexts")
     )
     history, l0_source = _parse_runtime_config(_optional_mapping(payload, "runtime"))
+    # The host-OOM budget counts prior attempts of the same job, and only
+    # attempts still retained can be counted. A budget larger than the
+    # retention could never be reached, so the job would restart for ever
+    # while the configuration claimed a ceiling.
+    host_oom_retries = policy_contexts.host_oom_confirmation_retry.allowed_retries
+    if (
+        policy_contexts.host_oom_confirmation_retry.enabled
+        and host_oom_retries > history.max_attempts_per_job
+    ):
+        raise ValueError(
+            "policy_contexts.host_oom_confirmation_retry.allowed_retries "
+            f"({host_oom_retries}) must not exceed runtime.history.max_attempts_per_job "
+            f"({history.max_attempts_per_job}), or the budget can never be reached"
+        )
 
     model_defaults = _optional_mapping(payload, "model_defaults")
     raw_routes = payload.get("model_routes", [])

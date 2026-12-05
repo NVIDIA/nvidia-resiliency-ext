@@ -525,6 +525,7 @@ class _DetectedEvidence:
     registry_observations: tuple[_RegistryObservation, ...]
     cause_confirmation_count: int
     cause_confirmations: tuple[FailureEvidence, ...]
+    confirmed_cause_registry_ids: tuple[str, ...]
     high_signal_lines: tuple[int, ...]
     occurrence_groups: tuple[NormalizedOccurrenceGroup, ...]
     distributed_failure_incidents: tuple[DistributedFailureIncident, ...]
@@ -912,6 +913,36 @@ def build_l0_bundle_from_observations(
         observations._end_reduction()
 
 
+def _confirmed_cause_registry_ids(
+    observations: Sequence[_RegistryObservation],
+    progress: ProgressFacts,
+) -> tuple[str, ...]:
+    """Which causes the log confirms, independent of what was selected.
+
+    Built from every confirmation rather than from the three kept for the
+    model, because that sample keeps the first two and the last: a host-OOM
+    record sitting between several CUDA ones disappears from it, and a policy
+    that asks "did the kernel kill a task in this attempt" would answer no.
+
+    A confirmation with training progress after it is left out. The run kept
+    going, so whatever was confirmed there is not what ended the attempt, and
+    counting it would let a recovered event spend a budget meant for the
+    failure that stopped the run.
+    """
+
+    last_progress = max(progress.progress_lines, default=None)
+    return tuple(
+        sorted(
+            {
+                observation.registry_id
+                for observation in observations
+                if observation.registry_id
+                and (last_progress is None or observation.line >= last_progress)
+            }
+        )
+    )
+
+
 def _sibling_evidence(
     observations: L0ObservationAccumulator,
 ) -> tuple[Mapping[str, Any], ...]:
@@ -960,6 +991,10 @@ def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:
         _enrich_registry_observation(lines, observation)
         for observation in _sample_registry_observations(cause_confirmation_observations)
     )
+    confirmed_cause_registry_ids = _confirmed_cause_registry_ids(
+        cause_confirmation_observations,
+        progress,
+    )
     diagnostic_occurrence_seeds = _collect_diagnostic_occurrence_seeds(lines)
     rdma_port_lifecycle_events = _collect_rdma_port_lifecycle_events(lines)
     rdma_port_lifecycle_seeds = _rdma_port_lifecycle_occurrence_seeds(rdma_port_lifecycle_events)
@@ -1004,6 +1039,7 @@ def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:
         registry_observations=registry_observations,
         cause_confirmation_count=len(cause_confirmation_observations),
         cause_confirmations=cause_confirmations,
+        confirmed_cause_registry_ids=confirmed_cause_registry_ids,
         high_signal_lines=high_signal_lines,
         occurrence_groups=occurrence_groups,
         distributed_failure_incidents=distributed_failure_incidents,
@@ -1261,6 +1297,7 @@ def _assemble_bundle(
         selected_observed_failure=contextual.selected_observed_failure,
         cascades=contextual.cascades,
         cause_confirmations=detected.cause_confirmations,
+        confirmed_cause_registry_ids=detected.confirmed_cause_registry_ids,
         failure_episodes=contextual.failure_episodes,
         distributed_failure_incidents=detected.distributed_failure_incidents,
         post_fault_summaries=contextual.post_fault_summaries,

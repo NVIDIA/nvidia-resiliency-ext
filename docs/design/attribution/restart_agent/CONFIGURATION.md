@@ -112,6 +112,8 @@ rule.
 | `policy_contexts.port_bind_confirmation_retry.allowed_retries` | integer | `1` | Non-negative same-root confirmation budget for a matched port-bind conflict. |
 | `policy_contexts.rejected_iteration_retry_then_skip.enabled` | boolean | `true` | Enables matching the typed rejected-nonfinite-iteration signature. |
 | `policy_contexts.rejected_iteration_retry_then_skip.allowed_retries` | integer | `2` | Non-negative retry budget supplied when that current signature matches. |
+| `policy_contexts.host_oom_confirmation_retry.enabled` | boolean | `true` | Enables matching a confirmed Linux OOM kill from the L0 cause confirmations, independent of which line was selected as the cause. |
+| `policy_contexts.host_oom_confirmation_retry.allowed_retries` | integer | `1` | Consecutive prior attempts of the same job that carried the confirmation before the job is stopped. Counted regardless of progress between attempts, because host memory exhaustion is deterministic for the same job and configuration. Must not exceed `runtime.history.max_attempts_per_job`, or the budget could never be reached. |
 
 A policy context does not change L0 identity or L1 semantics. L4 records the
 ordinary base rule, then applies a matching context as the effective policy.
