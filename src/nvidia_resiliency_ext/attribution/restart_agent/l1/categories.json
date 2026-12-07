@@ -10,7 +10,7 @@
     {
       "id": 2,
       "name": "Node failure / SLURM externally terminated",
-      "description": "External node termination: the scheduler reporting a node failure, or the launcher's own health check refusing a node before it joins the rendezvous - 'UnhealthyNodeException: Node <node> is unhealthy', or 'Received signal N during rendezvous', which read like cat 41 and are not. Claim a refusal only when the cycle being analysed never got started: a refusal during a later rendezvous is what blocked the restart, not what ended the cycle.",
+      "description": "External node termination: the scheduler reporting a node failure, or the launcher's own health check refusing a node before it joins the rendezvous - \"UnhealthyNodeException: Node <node> is unhealthy\", or an unhealthy GPU, an unhealthy NIC link, or invalid or unreadable storage paths. A refused node never starts work, so the application log shows only the ranks that did start losing their peers at once, which read like cat 41 and are not. The check runs as a node joins a rendezvous, after the previous cycle has ended, so a refusal is this category only when the cycle being analysed never got started. If the cycle completed iterations and then failed, the refusal is what blocked the restart, not what ended the cycle. Two messages raise the same exception without being a node fault: \"Received signal N during rendezvous\", the process stopped while it waits, and \"excluded by scheduler state\", the scheduler withdrawing a segment.",
       "decision": "RESTART"
     },
     {
@@ -184,7 +184,7 @@
     {
       "id": 31,
       "name": "CPU OOM / Linux OOM killer",
-      "description": "Host memory exhausted: the kernel's OOM killer takes one or more ranks, seen as a bare 'Killed' and corroborated by the scheduler's own cgroup record - an oom_kill count, or a per-task 'Out Of Memory' naming the node - which may arrive from the batch output beside the log rather than the log itself. The killed process writes nothing, so the log holds only the teardown that followed. Not cat 32, which is device memory, and not cat 44, where an allocator refuses on its own budget and nothing is killed.",
+      "description": "Host memory exhausted: the kernel's OOM killer takes one or more ranks, seen as a bare 'Killed' and corroborated by a slurmstepd 'Detected N oom_kill events' record, or by a per-task 'Out Of Memory' naming the node. Either surface is sufficient on its own, and the record may come from the scheduler's own output beside the log rather than from the log. The killed process writes nothing, so what the log ends with is interpreter teardown - \"TypeError: 'NoneType' object is not callable\", or a peer reporting the connection closed - which are artifacts of the kill, not its cause. Exhaustion is deterministic for the same job and configuration: an unchanged retry is expected to hit the same ceiling. Not cat 32, which is device memory, and not cat 44, where an allocator refuses on its own budget and nothing is killed.",
       "decision": "RESTART"
     },
     {
