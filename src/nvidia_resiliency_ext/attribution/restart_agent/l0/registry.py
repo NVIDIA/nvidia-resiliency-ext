@@ -336,6 +336,21 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # An allocator refusing on its own configured ceiling, which is neither
+        # of the two OOMs above: no process is killed and the kernel records
+        # nothing. The exact wording belongs here rather than in the category
+        # description, so the taxonomy stays about the mechanism and this stays
+        # about the string one framework happens to print.
+        registry_id="allocator_budget_exhausted",
+        pattern=re.compile(
+            r"\bbuffer budget exceeded\b"
+            r"|\bbudget exceeded:\s*request=\d+\b"
+            r"|\bpinned\b.{0,40}\bbudget (?:exceeded|exhausted)\b",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="linux_oom_kill_confirmation",
         pattern=re.compile(
             r"\bDetected\s+\d+\s+oom_kill events\b"
@@ -492,6 +507,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "nvrx_section_timeout_kill": ("over its timeout", "rank monitor", "rank-monitor"),
     "worker_exited_on_signal": ("exitcode", "local_rank", "worker exited"),
     "worker_self_aborted": ("exitcode", "local_rank", "worker exited"),
+    "allocator_budget_exhausted": ("budget exceeded", "budget exhausted"),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",

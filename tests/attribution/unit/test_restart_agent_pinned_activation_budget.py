@@ -29,6 +29,7 @@ recurrence behaviour silently depends on.
 """
 
 from nvidia_resiliency_ext.attribution.restart_agent.identity import canonical_observed_fingerprint
+from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
 from nvidia_resiliency_ext.attribution.restart_agent.l1.categories import category_by_id
 from nvidia_resiliency_ext.attribution.restart_agent.l4 import L4PolicyInput, evaluate_policy
 from nvidia_resiliency_ext.attribution.restart_agent.models import (
@@ -81,29 +82,39 @@ def test_category_is_restart_labelled():
     assert category.decision == "RESTART"
 
 
-def test_category_names_the_raising_frame_and_the_saturation_shape():
-    """A picker choosing between this and cat 28 needs the discriminator, not just
-    the message: the pool is full rather than the request oversized."""
+def test_the_exact_wording_lives_in_the_registry_not_the_category():
+    """Review on #509: the category must not index on one framework's strings.
+
+    The discriminating text is a signature L0 matches by regex - cheap,
+    deterministic, and replaceable when another allocator words it differently.
+    The category stays about the mechanism, so it can still fire for a pool
+    this particular file never touches.
+    """
+
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "allocator_budget_exhausted")
+    assert row.pattern.search(OCCURRENCE_A)
+    assert row.pattern.search(OCCURRENCE_B)
+    # The two readings of "ran out of memory" it must not swallow.
+    assert not row.pattern.search("CUDA out of memory. Tried to allocate 2.00 GiB")
+    assert not row.pattern.search("Detected 153 oom_kill events in StepId=1.0")
 
     description = category_by_id(PINNED_BUDGET_CATEGORY_ID).description
-    for token in (
-        "Pinned activation buffer budget exceeded",
-        "pinned_activation_buffer.py",
-        "fine_grained_activation_offload.py",
-        "unused_tail",
-    ):
-        assert token in description, f"{token!r} missing from the category description"
+    for leaked in ("pinned_activation_buffer.py", "fine_grained_activation_offload.py"):
+        assert leaked not in description, f"{leaked!r} belongs in the registry"
 
 
-def test_category_excludes_the_three_it_is_confusable_with():
+def test_category_separates_itself_from_the_three_it_is_confusable_with():
     """Cat 28 took both production cases. Cat 31 and cat 32 are the other two
-    readings of 'ran out of memory', and both are STOP, so a wrong turn there
-    costs the job its restart."""
+    readings of 'ran out of memory', and a wrong turn there costs the restart.
+
+    Naming them is what the picker needs; the paragraph of prose each used to
+    get is not.
+    """
 
     description = category_by_id(PINNED_BUDGET_CATEGORY_ID).description
-    assert "Not cat 28" in description
-    assert "Not cat 31" in description
-    assert "Not cat 32" in description
+    for cid in ("cat 28", "cat 31", "cat 32"):
+        assert cid in description
+    assert len(description) < 800, f"description is {len(description)} chars; house median is ~250"
 
 
 def test_category_description_states_no_verdict():
