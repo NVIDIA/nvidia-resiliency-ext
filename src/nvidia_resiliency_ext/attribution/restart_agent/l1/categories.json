@@ -252,6 +252,12 @@
       "name": "Fabric resource allocation failure at init (NVLS / multicast)",
       "description": "A node cannot acquire a fabric resource while communicators are being built, before any iteration completes: NCCL WARN from nvlsAllocateMem 'Failed to bind NVLink SHARP (NVLS) Multicast memory', commonly with CUDA error 802 'system not yet initialized', or an equivalent multicast/fabric allocation failure on one node. Its own ranks then raise a DistBackendError 'unhandled cuda error' and every other rank reports 'remote process exited or there was a network error'. Those peer reports are the cascade, not the cause - pick this rather than cat 13 when an allocation failure names the node that went first. Zero completed iterations is required: the allocation is attempted during setup, so a job that reached training did not fail this way. Use cat 7 instead when the log carries an Xid, ECC or peer-access hardware fault rather than an allocation refusal. The refusal is bound to one node or rack; the workload is unmodified and runs elsewhere, which is what separates this from a workload fault.",
       "decision": "EXCLUDED"
+    },
+    {
+      "id": 43,
+      "name": "Activation offload buffer budget exhausted",
+      "description": "Memory exhaustion that is neither host RAM (cat 31) nor device memory (cat 32): an allocator's own pool or budget refuses a request while memory outside that pool is still available. No process is killed and the kernel reports nothing - the process raises its own budget error, naming the requested size against the pool's capacity and remaining space. The ceiling is configured rather than physical, so the same unchanged workload may run far longer before hitting it, or not hit it at all, which is what separates it from a deterministic configuration fault (cat 28).",
+      "decision": "RESTART"
     }
   ]
 }
