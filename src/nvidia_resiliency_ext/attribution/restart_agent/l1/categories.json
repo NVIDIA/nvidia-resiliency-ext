@@ -10,7 +10,7 @@
     {
       "id": 2,
       "name": "Node failure / SLURM externally terminated",
-      "description": "SLURM 'CANCELLED DUE TO NODE FAILURE' or other external node termination.",
+      "description": "External node termination: the scheduler reporting a node failure, or the launcher's own health check refusing a node before it joins the rendezvous - \"UnhealthyNodeException: Node <node> is unhealthy\", or an unhealthy GPU, an unhealthy NIC link, or invalid or unreadable storage paths. A refused node never starts work, so the application log shows only the ranks that did start losing their peers at once, which read like cat 41 and are not. The check runs as a node joins a rendezvous, after the previous cycle has ended, so a refusal is this category only when the cycle being analysed never got started. If the cycle completed iterations and then failed, the refusal is what blocked the restart, not what ended the cycle - a hint about where to look, since a device fault on that node is usually also in this log. Two messages raise the same exception without being a node fault: \"Received signal N during rendezvous\", the process stopped while it waits, and \"excluded by scheduler state\", the scheduler withdrawing a segment.",
       "decision": "RESTART"
     },
     {
