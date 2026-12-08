@@ -19,6 +19,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
     LocalLogSource,
     LogSnapshot,
 )
+from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
 from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
 from nvidia_resiliency_ext.services.attrsvc import host_oom
 from nvidia_resiliency_ext.services.attrsvc import slurm_out as slurm_out_reader
@@ -801,3 +802,125 @@ def test_a_log_with_no_clock_keeps_the_block_at_the_end(experiment):
     source = SiblingEvidenceSource(LocalLogSource(str(path)), probes=[probe])
     texts = [item.text for item in source.snapshot().line_store.log_lines()]
     assert "oom_kill" in texts[-1], texts
+
+
+# --- the four findings review raised on the placement -------------------
+
+
+def _stamped_log(path, count, *, start_hour=1):
+    """A log long enough that the anchor sampler actually samples."""
+
+    lines = []
+    for i in range(count):
+        moment = start_hour * 3600 + i
+        h, m, s = moment // 3600, (moment % 3600) // 60, moment % 60
+        lines.append(f" 0: [2026-09-15 {h:02d}:{m:02d}:{s:02d}] iteration {i}/{count}")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def _probe_at(stamp_text, origin_line=34):
+    def probe(_log_path, **_kwargs):
+        return SiblingEvidence(
+            heading="--- the scheduler's own output ---",
+            lines=(
+                SiblingLine(
+                    origin="slurm_out/slurm-1_0.out",
+                    origin_line=origin_line,
+                    text=f" 7: [{stamp_text} 1 slurmstepd] error: Detected 4 oom_kill events",
+                ),
+            ),
+        )
+
+    return probe
+
+
+def test_a_kill_after_the_last_sampled_anchor_still_precedes_what_follows(experiment):
+    """Review on #552: anchors stop short of the end of the file.
+
+    Sampling 64 points of a 64,000-line log leaves a thousand lines past the
+    final anchor. A kill in that stretch was being sent to the very end,
+    which is the bug the whole change exists to remove - just moved to the
+    last one per cent of the file.
+    """
+
+    _, logs, _ = experiment
+    path = _stamped_log(logs / "long.log", 4000)
+    total = len(path.read_text().splitlines())
+    # Anchors are sampled every total/64 lines, so the last one sits near
+    # line 3969 of 4000. 02:06:30 is past it and still well short of the end.
+    # The half second keeps the assertion off the tie rule: a stamp equal to a
+    # line's own is placed after that line, which is its own question.
+    source = SiblingEvidenceSource(
+        LocalLogSource(str(path)), probes=[_probe_at("Sep 15 02:06:30.500000")]
+    )
+    store = source.snapshot().line_store
+
+    assert store.insert_at is not None
+    assert store.insert_at < total, "a kill before the end must not be sent to the end"
+    before = store.line(store.insert_at - 1)
+    after = store.line(store.insert_at + store.appended_line_count)
+    assert "02:06:30" in before, before
+    assert "02:06:31" in after, after
+
+
+def test_a_kill_after_midnight_does_not_sort_before_the_old_year(experiment):
+    """Review on #552: two of the four stamp shapes carry no year."""
+
+    _, logs, _ = experiment
+    path = logs / "newyear.log"
+    path.write_text(
+        "\n".join(
+            [
+                " 0: [2026-12-31 23:58:00] iteration 10/20",
+                " 0: [2026-12-31 23:59:00] iteration 11/20",
+                " 7: [2027-01-01 00:05:00] Exception ignored in atexit callback",
+            ]
+        )
+        + "\n"
+    )
+    source = SiblingEvidenceSource(
+        LocalLogSource(str(path)), probes=[_probe_at("Jan 01 00:01:00.000000")]
+    )
+    texts = [item.text for item in source.snapshot().line_store.log_lines()]
+
+    record = next(i for i, text in enumerate(texts) if "oom_kill" in text)
+    old_year = next(i for i, text in enumerate(texts) if "23:59:00" in text)
+    new_year = next(i for i, text in enumerate(texts) if "atexit" in text)
+    assert old_year < record < new_year, texts
+
+
+def test_the_bundle_reads_the_block_where_it_was_placed(experiment):
+    """Review on #552: taking the last N lines returns teardown instead.
+
+    The finalized bundle must carry the probe's own heading and records, not
+    whatever the run happened to write after the moment they describe.
+    """
+
+    _, logs, _ = experiment
+    path = logs / "placed.log"
+    path.write_text(
+        "\n".join(
+            [
+                " 0: [2026-09-15 18:10:00] iteration 100/200",
+                " 7: [2026-09-15 18:20:00] Exception ignored in atexit callback",
+                " 7: [2026-09-15 18:21:00] TypeError: 'NoneType' object is not callable",
+            ]
+        )
+        + "\n"
+    )
+    source = SiblingEvidenceSource(
+        LocalLogSource(str(path)), probes=[_probe_at("Sep 15 18:15:00.000000")]
+    )
+    snapshot = source.snapshot()
+    store = snapshot.line_store
+    first, last = store.appended_span
+    # The block is genuinely mid-file, or the rest of this proves nothing.
+    assert last < store.line_count
+
+    bundle = build_l0_bundle(str(path), source_log=snapshot)
+    texts = [str(item.get("text") or "") for item in (bundle.sibling_evidence or ())]
+    assert texts, "the bundle carried no sibling evidence at all"
+    assert any("oom_kill" in text for text in texts), texts
+    assert not any("atexit" in text for text in texts), texts
+    assert not any("NoneType" in text for text in texts), texts

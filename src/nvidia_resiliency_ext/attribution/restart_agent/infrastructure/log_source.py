@@ -258,6 +258,21 @@ class AppendedLineStore:
     def insert_at(self) -> int | None:
         return self._insert_at
 
+    @property
+    def appended_span(self) -> tuple[int, int] | None:
+        """The lines the block occupies, 1-based and inclusive.
+
+        A reader that wants the appended lines has to ask for this rather
+        than take the last N: once the block is placed in time it is usually
+        in the middle, and the last N lines are then whatever the run wrote
+        afterwards.
+        """
+
+        if not self._appended:
+            return None
+        before = self._before()
+        return before + 1, before + len(self._appended)
+
     def _before(self) -> int:
         """How many of the source's own lines precede the appended block."""
 
@@ -307,11 +322,16 @@ class AppendedLineStore:
         for line_no in range(max(start, before + 1), min(last, block_end) + 1):
             yield LogLine(line=line_no, text=self._appended[line_no - before - 1])
         if last > block_end:
-            for line_no in range(max(start, block_end + 1), last + 1):
-                text = self._base.line(line_no - len(self._appended))
-                if text is None:
-                    return
-                yield LogLine(line=line_no, text=text)
+            # Hand the rest back to the base store as a range. Reading it a
+            # line at a time costs a lock and a pread each on an indexed
+            # file, which is what the chunked readers exist to avoid.
+            shift = len(self._appended)
+            first_tail = max(start, block_end + 1)
+            for item in self._base.log_lines(
+                start_line=first_tail - shift,
+                end_line=last - shift,
+            ):
+                yield LogLine(line=item.line + shift, text=item.text)
 
 
 class IndexedFileLineStore:
@@ -628,9 +648,21 @@ class LogSnapshot:
 
     @property
     def appended_line_count(self) -> int:
-        """Trailing lines that came from beside the log rather than from it."""
+        """Lines that came from beside the log rather than from it."""
 
         return int(getattr(self._line_store, "appended_line_count", 0) or 0)
+
+    @property
+    def appended_span(self) -> tuple[int, int] | None:
+        """Which lines those are, inclusive, or ``None`` if there are none.
+
+        Proxied so that a reader holding the snapshot can find the block
+        without reaching into the store. Taking the last N lines instead is
+        wrong once the block is placed by its own clock, because the lines
+        after it are then whatever the run wrote next.
+        """
+
+        return getattr(self._line_store, "appended_span", None)
 
     @property
     def line_store(self) -> _LineStore:

@@ -334,6 +334,43 @@ def local_timestamp(text: str) -> float | None:
     return None
 
 
+#: Half a year. Two stamps further apart than this, once both are read into
+#: the same reference year, are on opposite sides of a New Year rather than
+#: six months apart - a cycle does not run that long.
+_YEAR_SECONDS = 365 * 86400
+_HALF_YEAR_SECONDS = _YEAR_SECONDS // 2
+
+
+def _aligned(moment: float, reference: float) -> float:
+    """``moment`` moved into the same year as ``reference``.
+
+    Two of the four stamp shapes carry no year, so all of them are read into
+    one. That reverses a cycle which runs through midnight on 31 December: a
+    kill on 1 January reads as eleven months before the lines it followed.
+    Pulling each stamp to the nearest side of the reference restores the
+    order without needing a year the log never wrote.
+    """
+
+    while moment - reference > _HALF_YEAR_SECONDS:
+        moment -= _YEAR_SECONDS
+    while reference - moment > _HALF_YEAR_SECONDS:
+        moment += _YEAR_SECONDS
+    return moment
+
+
+def _first_stamp_from(line_store: Any, index: int, total: int) -> tuple[int, float] | None:
+    """The first stamped line at or after ``index``, within the search window."""
+
+    for probe in range(index, min(total, index + _STAMP_SEARCH_WINDOW) + 1):
+        text = line_store.line(probe)
+        if text is None:
+            return None
+        moment = local_timestamp(text)
+        if moment is not None:
+            return probe, moment
+    return None
+
+
 def _stamped_anchors(line_store: Any, total: int, samples: int = 64) -> list[tuple[int, float]]:
     """Evenly spaced lines that carry a timestamp, as (line, moment).
 
@@ -347,18 +384,28 @@ def _stamped_anchors(line_store: Any, total: int, samples: int = 64) -> list[tup
     anchors: list[tuple[int, float]] = []
     step = max(1, total // max(samples, 1))
     for index in range(1, total + 1, step):
-        for offset in range(_STAMP_SEARCH_WINDOW):
-            probe = index + offset
-            if probe > total:
-                break
-            text = line_store.line(probe)
-            if text is None:
-                break
-            moment = local_timestamp(text)
-            if moment is not None:
-                anchors.append((probe, moment))
-                break
+        found = _first_stamp_from(line_store, index, total)
+        if found is not None and (not anchors or found[0] != anchors[-1][0]):
+            anchors.append(found)
     return anchors
+
+
+def _refine(line_store: Any, when: float, low: int, high: int) -> int:
+    """Walk the bracket for the last line at or before ``when``."""
+
+    best = low + 1
+    for probe in range(low, high + 1):
+        text = line_store.line(probe)
+        if text is None:
+            break
+        moment = local_timestamp(text)
+        if moment is None:
+            continue
+        if _aligned(moment, when) <= when:
+            best = probe + 1
+        else:
+            break
+    return best
 
 
 def insertion_point(line_store: Any, when: float) -> int | None:
@@ -381,30 +428,22 @@ def insertion_point(line_store: Any, when: float) -> int | None:
     anchors = _stamped_anchors(line_store, total)
     if not anchors:
         return None
-    if when < anchors[0][1]:
+
+    if when < _aligned(anchors[0][1], when):
         return anchors[0][0]
-    if when >= anchors[-1][1]:
-        return total + 1
 
     low_index, high_index = anchors[0][0], anchors[-1][0]
     for (left, left_moment), (right, _) in zip(anchors, anchors[1:]):
-        if left_moment <= when:
+        if _aligned(left_moment, when) <= when:
             low_index, high_index = left, right
-    # Refine inside the bracket the anchors identified, which is a few
-    # hundred lines rather than the whole file.
-    best = low_index + 1
-    for probe in range(low_index, high_index + 1):
-        text = line_store.line(probe)
-        if text is None:
-            break
-        moment = local_timestamp(text)
-        if moment is None:
-            continue
-        if moment <= when:
-            best = probe + 1
-        else:
-            break
-    return best
+
+    if _aligned(anchors[-1][1], when) <= when:
+        # Past the last anchor. Sampling stops short of the end, so the
+        # lines after it still have to be read rather than assumed later:
+        # a kill between the final anchor and the end of the file belongs
+        # before whatever teardown follows it, not after all of it.
+        return _refine(line_store, when, anchors[-1][0], total)
+    return _refine(line_store, when, low_index, high_index)
 
 
 @dataclass(frozen=True)
