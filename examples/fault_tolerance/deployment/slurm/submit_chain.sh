@@ -90,11 +90,7 @@ echo "World size:   $(( NVRX_TRAIN_TASKS * NODES_PER_TASK * GPUS_PER_NODE )) GPU
 echo "              (${NODES_PER_TASK} node(s)/task x ${GPUS_PER_NODE} GPU(s)/node)"
 echo "Profile:      ${NVRX_MODEL_PROFILE}    Work dir: ${NVRX_WORK_DIR}"
 
-# Materialise a self-contained sbatch in the work dir with the concrete NVRX_WORK_DIR
-# baked in (the template otherwise reads it from the exported env). This makes the run's
-# --ft-cycle-info-dir / --ft-checkpoint-iteration-file recoverable by anyone who can read
-# the file -- nvrx-watch resolves them straight from this script, the same way it reads a
-# production InJob sbatch. Submitting this copy also means the job's Command= points at it.
+# Submit a copy with the shared work directory recorded in the script.
 RUN_SBATCH="${NVRX_WORK_DIR}/nvrx_singleton_array.sbatch"
 if [[ "${NVRX_DRY_RUN:-0}" != "1" ]]; then
     sed "s#^NVRX_WORK_DIR=.*#NVRX_WORK_DIR=\"${NVRX_WORK_DIR}\"#" "${SBATCH_SCRIPT}" > "${RUN_SBATCH}"
@@ -124,10 +120,3 @@ for (( i = 1; i <= NVRX_CHAIN_DEPTH; i++ )); do
         sbatch "${SBATCH_ARGS[@]}" "${RUN_SBATCH}"
     fi
 done
-
-# nvrx-watch only reports an exhausted chain when this marker exists, so an account
-# with no chain running stays quiet.
-if [[ "${NVRX_DRY_RUN:-0}" != "1" ]]; then
-    printf '%s\n' "${NVRX_JOB_NAME}" > "${HOME}/.nvrx_watch_expect_chain"
-    echo "Marked ${HOME}/.nvrx_watch_expect_chain; nvrx-watch will now page on chain exhaustion."
-fi

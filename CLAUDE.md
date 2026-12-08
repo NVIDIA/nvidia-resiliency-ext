@@ -14,13 +14,9 @@ pip install .
 
 # Build wheels (Poetry)
 poetry build -f wheel
-
-# Build generates gRPC protobuf stubs and optionally a CUPTI C++ extension
-# Skip CUPTI build if CUDA/CUPTI not available:
-STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 pip install .
 ```
 
-The build process (`build.py`) compiles three proto files (`nvhcd.proto`, `data_records_aggregation.proto`, `nvrx_interface.proto`) and optionally builds a pybind11 CUPTI extension for straggler detection. Generated `*_pb2.py` / `*_pb2_grpc.py` files are gitignored and regenerated at build time.
+The build process (`build.py`) compiles three proto files (`nvhcd.proto`, `data_records_aggregation.proto`, `nvrx_interface.proto`) and builds the optional native checkpoint metadata writer. Generated `*_pb2.py` / `*_pb2_grpc.py` files are gitignored and regenerated at build time.
 
 Built wheels intentionally exclude source-only legacy LogSage code under
 `src/nvidia_resiliency_ext/attribution/legacy_logsage/`. Use a source checkout
@@ -62,8 +58,8 @@ pytest -s -vvv ./tests/fault_tolerance/unit/test_rank_monitor.py
 # Run a single test
 pytest -s -vvv ./tests/fault_tolerance/unit/test_rank_monitor.py::TestClassName::test_method_name
 
-# Straggler CPU-only subset (no CUPTI needed)
-pytest -s -vvv tests/straggler/unit/ -k "test_all_gather_object_calls_num or test_fail_if_not_initialized"
+# Section straggler tests
+pytest -s -vvv tests/straggler/unit/
 ```
 
 Functional tests (`func/`) require a multi-GPU/SLURM environment and are not run in standard CI.
@@ -106,7 +102,7 @@ Two submodules:
 
 ### `attribution/`
 Log and trace analysis for failure attribution. Contains:
-- `straggler/` — CUPTI-based GPU performance monitoring (`cupti_src/` is the C++ source). `straggler.py` exposes the main API. `reporting.py` handles statistical scoring and all-gather across ranks.
+- `straggler/` — per-rank section timing. `straggler.py` exposes the main API. `reporting.py` handles statistical scoring and all-gather across ranks.
 - `restart_agent/` — packaged restart-agent log decision engine used by attrsvc/restart-agent flows.
 - `trace_analyzer/` — packaged Flight Recorder analysis.
 - `mcp_integration/` — MCP (Model Context Protocol) server for packaged `restart_agent` and `fr_analyzer`; legacy LogSage MCP tools are opt-in from a source checkout.
@@ -129,8 +125,6 @@ Deployment assets for standalone services: `attrsvc/` (FastAPI server for LLM lo
 | Variable | Purpose |
 |---|---|
 | `NVRX_LOG_DEBUG=1` | Enable debug logging |
-| `STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1` | Skip CUPTI C++ build |
-| `CUDA_PATH` | Override CUDA installation path (auto-detected otherwise) |
 
 ## Protobuf / gRPC
 
@@ -148,7 +142,6 @@ Generated stubs are gitignored. If you modify `.proto` files, rebuild with `pip 
 - Tests that import `nvidia_resiliency_ext.attribution.legacy_logsage` require
   source-checkout mode (`PYTHONPATH=src`) because `legacy_logsage/**` is
   intentionally excluded from wheels.
-- Some straggler tests require CUPTI; use `-k` filtering to select CPU-only tests.
 - `MKL_SERVICE_FORCE_INTEL=1` may be needed to work around MKL threading issues in test environments.
 
 ## Contribution Workflow

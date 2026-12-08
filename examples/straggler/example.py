@@ -15,9 +15,7 @@
 
 #
 # This is a basic example of straggler detection usage with a simple DDP workload
-# It uses straggler detection API to wrap the forward pass and measure GPU performance
-# GPU performance scores are printed at regular intervals
-# You can try "nvidia-smi -i <GPU idx> -lgc 800" to slow down some GPUs and see the effect.
+# It measures forward-pass wall-clock times and reports per-rank section scores.
 #
 
 import argparse
@@ -95,7 +93,7 @@ def train(args) -> None:
         for batch_idx, (data, target) in enumerate(loader):
             data, target = data.to(device), target.to(device)
 
-            with straggler.Detector.detection_section("fwd", profile_cuda=True):
+            with straggler.Detector.detection_section("fwd"):
                 output = ddp_model(data)
 
             loss = loss_fn(output, target)
@@ -112,10 +110,10 @@ def train(args) -> None:
                 report = straggler.Detector.generate_report()
                 if rank == 0:
                     print(
-                        f"Rank {local_rank} GPUs relative perf: {report.gpu_relative_perf_scores}"
+                        f"Rank {local_rank} sections relative perf: {report.section_relative_perf_scores}"
                     )
                     print(
-                        f"Rank {local_rank} GPUs individual perf: {report.gpu_individual_perf_scores}"
+                        f"Rank {local_rank} sections individual perf: {report.section_individual_perf_scores}"
                     )
 
             total_iters_made += 1

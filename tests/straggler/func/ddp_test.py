@@ -69,18 +69,6 @@ def parse_args():
         help='Time interval for .generate_report_if_interval_elapsed in seconds',
     )
     parser.add_argument(
-        '--straggler_gpu_rel_threshold',
-        type=float,
-        default=0.7,
-        help='Threshold for identify_stragglers',
-    )
-    parser.add_argument(
-        '--straggler_gpu_indiv_threshold',
-        type=float,
-        default=0.7,
-        help='Threshold for identify_stragglers',
-    )
-    parser.add_argument(
         '--straggler_section_rel_threshold',
         type=float,
         default=0.7,
@@ -123,14 +111,6 @@ def round_float_values(d: Dict) -> Dict:
     return {k: round(v, 2) for k, v in d.items()}
 
 
-def print_gpu_scores(report, rank):
-    print(f"=== GPUs perf scores. Report from rank {rank} ===")
-    rel_scores = round_float_values(report.gpu_relative_perf_scores)
-    print("GPU relative perf scores:", rel_scores)
-    indiv_scores = round_float_values(report.gpu_individual_perf_scores)
-    print("GPU individual perf scores:", indiv_scores)
-
-
 def print_section_scores(report, rank):
     print(f"=== Sections perf scores. Report from rank {rank} ===")
     rel_scores = {}
@@ -145,10 +125,6 @@ def print_section_scores(report, rank):
 
 def print_stragglers(stragglers):
     # Print stragglers in easy to parse format
-    for s in stragglers['straggler_gpus_relative']:
-        print(f"DETECTED RELATIVE STRAGGLER GPU RANK={s.rank} NODE={s.node}")
-    for s in stragglers['straggler_gpus_individual']:
-        print(f"DETECTED INDIVIDUAL STRAGGLER GPU RANK={s.rank} NODE={s.node}")
     for section in stragglers['straggler_sections_relative']:
         for s in stragglers['straggler_sections_relative'][section]:
             print(f"DETECTED RELATIVE STRAGGLER SECTION={section} RANK={s.rank} NODE={s.node}")
@@ -223,12 +199,9 @@ def main():
 
         if report:
             print(f"STRAGGLER REPORT #{report_idx}")
-            print_gpu_scores(report, rank)
             print_section_scores(report, rank)
             stragglers = report.identify_stragglers(
-                gpu_rel_threshold=args.straggler_gpu_rel_threshold,
                 section_rel_threshold=args.straggler_section_rel_threshold,
-                gpu_indiv_threshold=args.straggler_gpu_indiv_threshold,
                 section_indiv_threshold=args.straggler_section_indiv_threshold,
             )
             print_stragglers(stragglers)

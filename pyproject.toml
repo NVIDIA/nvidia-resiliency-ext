@@ -21,7 +21,6 @@ packages = [
 
 exclude = [
     "src/nvidia_resiliency_ext/attribution/legacy_logsage/**",
-    "src/nvidia_resiliency_ext/attribution/straggler/cupti_src",
 ]
 
 [tool.poetry.build]

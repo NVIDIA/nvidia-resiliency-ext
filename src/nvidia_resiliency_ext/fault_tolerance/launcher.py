@@ -548,6 +548,9 @@ class LocalElasticAgent(SimpleElasticAgent):
         # whether it was published.
         self._cycle_end_report: Optional[NodeCycleEndReport] = None
         self._cycle_end_report_published = False
+        # The latest cycle this launcher started workers for; None until it did. A hot spare
+        # or late joiner waiting for a round has none for the running cycle.
+        self._workers_cycle: Optional[int] = None
         # Sends the end reports towards the CycleAnalyzer, on this launcher's gRPC data record
         # stream (it only queues them); None publishes nothing.
         self._cycle_info_publisher = cycle_info_publisher
@@ -872,9 +875,18 @@ class LocalElasticAgent(SimpleElasticAgent):
         elsewhere would otherwise never report. A report already recorded for the cycle is
         kept, and one already published is not sent again. Queued without waiting: it is
         sent with the last logs, when the data record stream is drained at exit.
+
+        Nothing is reported for a cycle this launcher started no workers for, e.g. as a hot
+        spare whose round is still the running cycle: the analyzer counts every report
+        toward the cycle's active launchers, so the report could complete the cycle before
+        an active launcher's report arrives, which would then be dropped.
         """
+        cycle = self._get_global_cycle_number()
+        if self._workers_cycle != cycle:
+            logger.debug(f"No end report for cycle {cycle}: this launcher ran no workers in it")
+            return
         report = self._cycle_end_report
-        if report is None or report.cycle_number != self._get_global_cycle_number():
+        if report is None or report.cycle_number != cycle:
             self._record_cycle_end_report(end_reason)
         elif self._cycle_end_report_published:
             return
@@ -1510,6 +1522,8 @@ class LocalElasticAgent(SimpleElasticAgent):
         # The rendezvous round is operational state. Worker launch must not depend
         # on telemetry state being available or initialized.
         restart_count = self._get_global_cycle_number()
+        # This launcher runs workers in this cycle, so it reports how the cycle ends.
+        self._workers_cycle = restart_count
 
         # Send current cycle number to rank monitors for logging
         self._send_cycle_to_rank_monitors(restart_count)

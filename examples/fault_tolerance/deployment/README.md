@@ -9,11 +9,8 @@ This directory adds scheduler deployment: hot/cold spare capacity,
 independently replaceable allocation units, rendezvous-host loss, and continuation
 across jobs.
 
-```text
-deployment/
-  slurm/          singleton job-array chain and optional scheduler-health producer
-  watch/          out-of-job watcher for chain and restart anomalies
-```
+The [Slurm example](slurm/README.md) implements a singleton job-array chain
+with an optional scheduler-health producer.
 
 ## Recovery levels
 
@@ -59,12 +56,8 @@ The example currently also cancels queued successors on a no-restart verdict;
 correcting that existing script policy is outside the control-host refactor.
 Use a unique job name for independent chains.
 
-A hard node loss or SIGKILL may prevent the trap from running. The
-[watcher](watch/README.md) defaults to observe-only and reports stranded spares.
-For their own run, an owner can explicitly enable `--act` to release pending
-spares in an orphaned generation. This limited action does not promise cleanup
-of every running peer or make a failed control host highly available. Verify
-that the generation has fully drained before expecting its successor to run.
+A hard node loss or SIGKILL may prevent the trap from running. Check the failed
+array for stranded tasks and cancel any that remain so its successor can start.
 
 Requeue is disabled for this recipe: an old task 0 will not return under the same
 array identity. Cold replacement uses other array tasks; host loss uses a new
@@ -84,5 +77,4 @@ still owns scheduler launch and cleanup; see the
 
 The scheduler segment-health producer is optional. It publishes decisions that
 are consumed at the next rendezvous boundary; it does not evict running Slurm
-allocations. The external watcher detects and reports anomalies separately from
-InJob's section monitoring and checkpoint-progress stop policy.
+allocations.

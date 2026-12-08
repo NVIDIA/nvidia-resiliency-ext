@@ -2299,6 +2299,8 @@ class TestCycleTelemetry:
         env = start.call_args.kwargs["envs"][0]
         assert env["TORCHELASTIC_RESTART_COUNT"] == "4"
         agent._send_cycle_to_rank_monitors.assert_called_once_with(4)
+        # The launcher runs workers in cycle 4, so it reports how cycle 4 ends.
+        assert agent._workers_cycle == 4
 
 
 def _end_report_agent(cycle_info_dir="/cycle_infos"):
@@ -2314,6 +2316,7 @@ def _end_report_agent(cycle_info_dir="/cycle_infos"):
     agent._cycle_end_report = None
     agent._cycle_end_report_published = False
     agent._cycle_info_publisher = None
+    agent._workers_cycle = 3  # it runs workers in the current cycle
     agent._timeout_stops_lock = threading.Lock()
     agent._get_global_cycle_number = MagicMock(return_value=3)
     agent._collect_rank_monitor_timeouts = MagicMock(return_value={})
@@ -2378,6 +2381,26 @@ class TestReportCycleEndOnExit:
             (2, pb.CycleEndReasonWorkerFailed),
             (3, pb.CycleEndReasonWorkerTerminatedDueToPeer),
         ]
+
+    def test_a_launcher_that_never_ran_workers_reports_nothing(self):
+        """A hot spare whose round is still the running cycle: its report would count
+        toward the cycle's active launchers at the analyzer."""
+        agent = self._agent()
+        agent._workers_cycle = None
+
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert self._published(agent) == []
+        assert agent._cycle_end_report is None
+
+    def test_a_launcher_that_ran_workers_only_in_an_earlier_cycle_reports_nothing(self):
+        """E.g. it was active in cycle 2, then standby in cycle 3."""
+        agent = self._agent()
+        agent._workers_cycle = 2
+
+        agent._report_cycle_end_on_exit(pb.CycleEndReasonWorkerTerminatedDueToPeer)
+
+        assert self._published(agent) == []
 
 
 class TestRecordCycleEndReport:

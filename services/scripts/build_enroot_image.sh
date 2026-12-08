@@ -99,7 +99,7 @@ enroot start --rw --root --mount "${REPO_ROOT}:/tmp/repo" "${CONTAINER_NAME}" ba
     
     # Install the root package, which owns both service entry points.
     echo "  Installing nvidia-resiliency-ext..."
-    STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 pip install --no-cache-dir .
+    pip install --no-cache-dir .
     
     # Verify commands are available
     echo "  Verifying installed commands..."

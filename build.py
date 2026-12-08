@@ -13,86 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import glob
 import os
-import re
-import shutil
 import subprocess
 import sys
 
 from pybind11.setup_helpers import Pybind11Extension, build_ext
-
-
-def find_file_in_dir(cuda_path, sfile):
-    """
-    Looks for file under the directory specified by the cuda_path argument.
-    If file is not found, returns None
-
-    Args:
-        cuda_path (str): Directory where to look for the files
-        sfile (str): The file to look for (e.g., 'libcupti.so').
-
-    Returns:
-        tuple: (directory_of_file1, directory_of_file2) or (None, None) if either file is not found.
-    """
-
-    for root, _, files in os.walk(cuda_path):
-        if sfile in files:
-            return root
-    return None
-
-
-def _skip_ext_build():
-    ans = os.environ.get('STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD', '0')
-    return ans.lower() in ['1', 'on', 'yes', 'true']
-
-
-def get_cuda_path():
-    """
-    Determines the path to the CUDA installation.
-
-    Find the CUDA root directory under stanadard paths or using nvcc
-    as it's typically done in build systems like CMake.
-
-    1. Check if $CUDA_PATH is set or /usr/local/cuda exists; return it if so.
-    2. If not, check if nvcc is in PATH. If yes, run "nvcc -v test.cu" and parse output for CUDA root.
-    3. If neither method works, raise FileNotFoundError.
-
-    Returns:
-        str: The path to the CUDA installation directory.
-
-    Raises:
-        FileNotFoundError: If the CUDA installation cannot be found.
-    """
-    cuda_path = os.environ.get("CUDA_PATH", "/usr/local/cuda")
-    if os.path.isdir(cuda_path):
-        return cuda_path
-
-    nvcc_path = shutil.which("nvcc")
-    if nvcc_path:
-        try:
-            # try to extract CUDA root from nvcc output
-            result = subprocess.run(
-                [nvcc_path, "-v", "test.cu"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                check=False,
-                universal_newlines=True,
-            )
-            # match "#$ TOP=..." in output
-            match = re.search(r'#\$ TOP=([^\r\n]*)', result.stdout)
-            if match and os.path.isdir(match.group(1)):
-                return match.group(1)
-            else:
-                # fallback: get directory where nvcc is located
-                return os.path.dirname(os.path.dirname(nvcc_path))
-        except Exception:
-            pass
-
-    raise FileNotFoundError(
-        "CUDA installation not found in /usr/local/cuda or $CUDA_PATH, "
-        "and could not determine CUDA path from nvcc"
-    )
 
 
 def _compile_protos(proto_dir, proto_filenames):
@@ -189,8 +114,7 @@ def build(setup_kwargs):
         print(f"\nERROR: Unexpected error during proto compilation: {e}")
         raise
 
-    # Fast writer for checkpoint .metadata files. Needs only a C++ compiler, not CUDA, so it is
-    # built even when the CUPTI extension is skipped. It is optional: if it fails to compile, the
+    # Fast writer for checkpoint .metadata files. Needs only a C++ compiler. If it fails to compile, the
     # build continues and the checkpointing code falls back to its pure-Python writer.
     ext_modules = [
         Pybind11Extension(
@@ -211,38 +135,3 @@ def build(setup_kwargs):
             "zip_safe": False,
         }
     )
-
-    # Optionally build the CUPTI extension
-    if _skip_ext_build():
-        print(
-            "WARNING! CUPTI extension wont be build due to STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD flag."
-        )
-        return
-
-    include_dirs = None
-    library_dirs = None
-
-    cuda_path = get_cuda_path()
-
-    cupti_h = "cupti.h"
-    libcupti_so = "libcupti.so"
-    idir = find_file_in_dir(cuda_path, cupti_h)
-    ldir = find_file_in_dir(cuda_path, libcupti_so)
-    if idir and ldir:
-        include_dirs = [idir]
-        library_dirs = [ldir]
-    else:
-        raise FileNotFoundError(f"required files {libcupti_so} and {cupti_h} not found")
-
-    cpp_extension = Pybind11Extension(
-        'nvrx_cupti_module',
-        # Sort .cpp files for reproducibility
-        sorted(glob.glob('src/nvidia_resiliency_ext/attribution/straggler/cupti_src/*.cpp')),
-        include_dirs=include_dirs,
-        library_dirs=library_dirs,
-        libraries=['cupti'],
-        extra_compile_args=['-O3'],
-        language='c++',
-        cxx_std=17,
-    )
-    ext_modules.append(cpp_extension)  # the list setup_kwargs["ext_modules"] refers to

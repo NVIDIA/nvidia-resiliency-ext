@@ -149,15 +149,13 @@ restart a few times before giving up) and `NVRX_FAULT_DELAY` (60).
 
 **Timing:** **~1 fault cycle** — an estimated **2–3 min after the job starts running** (model
 init + `NVRX_FAULT_DELAY` + the progress check; lower `NVRX_FAULT_DELAY` to speed it up).
-Watch for `ft_launcher` exit `93`, then `cancel_chain` in task 0's stdout; the watcher
-then reports `chain_exhausted` (and, if `cancel_chain` had failed, `chain_not_cancelled`).
+Look for `ft_launcher` exit `93` and `cancel_chain` in task 0's stdout. Use
+`squeue` to confirm that all generations of the chain have drained.
 At the demo's `NODES_PER_TASK=1` task 0 records 93 itself: one task per step, no peer to
 trigger a teardown. At `NODES_PER_TASK>1` on a site with `KillOnBadExit=1` it will not — a
 peer exits 93 first, the step comes down, and task 0 is signalled during its store-host
 grace wait, so `srun` returns 143. That is why the trap reads `control/no_restart` rather
-than `$?`. `chain_not_cancelled` keys on sacct's code, so it cannot see that case either; a
-`cancel_chain` that fails there shows up as `chain_exhausted` or in `squeue`, not in that
-detector.
+than `$?`.
 
 ### Hot spares vs cold spares
 
@@ -184,9 +182,6 @@ ls $NVRX_WORK_DIR/nvrx/*/cycle_infos/          # one file per restart cycle
 tail -f $NVRX_WORK_DIR/nvrx/*/logs/nvrx_*.log  # control and node-agent logs
 cat $NVRX_WORK_DIR/checkpoints/latest_checkpointed_iteration.txt
 ```
-
-Then run [`../watch`](../watch) from a login node — it is what catches the failures
-neither the job nor `squeue` will tell you about.
 
 ## How one generation works
 
@@ -316,7 +311,6 @@ exit-93 chain cancellation on the target Slurm site. Verify optimizer steps and
 new checkpoint progress after restoration, not just a new process. A passing
 source/dry-run check does not establish GPU/Slurm recovery.
 
-For hard host loss, the batch EXIT trap may not run. `nvrx-watch` defaults to
-observe-only; owners must explicitly enable `--act` to cancel orphaned pending
-spares. That action does not cancel all possible running peers. The singleton
+A hard host loss can prevent the batch EXIT trap from running. Check the
+failed array for stranded tasks and cancel any that remain. The singleton
 successor remains blocked until every task in the old generation ends.

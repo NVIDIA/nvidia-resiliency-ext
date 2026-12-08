@@ -58,46 +58,46 @@ def _test_num_of_all_gather_object_calls(*args, **kwargs):
         node_name=f'testnode{rank}',
     )
 
-    # this is just to make the dummy kernel names longer
-    KERNEL_POSTFIX = '_' * 1024
+    # this is just to make the dummy section names longer
+    SECTION_POSTFIX = '_' * 32
 
-    # 1. report 4096 common kernels; each kernel has its dummy summary
-    kernel_summaries = {
-        f'kernel{k}_{KERNEL_POSTFIX}': _get_summary(np.ones(8)) for k in range(4096)
+    # 1. report 32 common sections; each section has its dummy summary
+    section_summaries = {
+        f'section{k}_{SECTION_POSTFIX}': _get_summary(np.ones(8)) for k in range(32)
     }
 
     with patch('torch.distributed.all_gather_object', wraps=orig_all_gather_obj) as mock_all_gather:
-        _ = report_gen.generate_report({}, kernel_summaries=kernel_summaries)
-        assert mock_all_gather.call_count == 2  # initial sync: kernel names, nodenames
+        _ = report_gen.generate_report(section_summaries=section_summaries)
+        assert mock_all_gather.call_count == 2  # initial sync: section names, nodenames
 
-    # 2. next report with same 4096 common kernels
+    # 2. next report with same 32 common sections
     with patch('torch.distributed.all_gather_object', wraps=orig_all_gather_obj) as mock_all_gather:
-        _ = report_gen.generate_report({}, kernel_summaries=kernel_summaries)
+        _ = report_gen.generate_report(section_summaries=section_summaries)
         assert mock_all_gather.call_count == 0  # no all gather object calls this time
 
-    # 3. report with 4096 old and 4096 new kernels
-    new_kernel_summaries = {
-        f'new_kernel{k}_{KERNEL_POSTFIX}': _get_summary(np.ones(8)) for k in range(4096)
+    # 3. report with 32 old and 32 new sections
+    new_section_summaries = {
+        f'new_section{k}_{SECTION_POSTFIX}': _get_summary(np.ones(8)) for k in range(32)
     }
-    new_kernel_summaries.update(kernel_summaries)
+    new_section_summaries.update(section_summaries)
 
     with patch('torch.distributed.all_gather_object', wraps=orig_all_gather_obj) as mock_all_gather:
-        _ = report_gen.generate_report({}, kernel_summaries=new_kernel_summaries)
-        assert mock_all_gather.call_count == 1  #  sync: kernel names
+        _ = report_gen.generate_report(section_summaries=new_section_summaries)
+        assert mock_all_gather.call_count == 1  #  sync: section names
 
-    # 4. next report with same 4096 old and 4096 new kernels
+    # 4. next report with same 32 old and 32 new sections
     with patch('torch.distributed.all_gather_object', wraps=orig_all_gather_obj) as mock_all_gather:
-        _ = report_gen.generate_report({}, kernel_summaries=new_kernel_summaries)
-        assert mock_all_gather.call_count == 0  #  there are no new kernel names to synchronize
+        _ = report_gen.generate_report(section_summaries=new_section_summaries)
+        assert mock_all_gather.call_count == 0  #  there are no new section names to synchronize
 
-    # 5. old kernels for ranks != 0, new kernel for rank 0
+    # 5. old sections for ranks != 0, new section for rank 0
     if rank == 0:
-        kernel_summaries5_rank0 = {'the_latest_kernel_rank0': _get_summary(np.ones(8))}
+        section_summaries5_rank0 = {'the_latest_section_rank0': _get_summary(np.ones(8))}
     else:
-        kernel_summaries5_rank0 = kernel_summaries
+        section_summaries5_rank0 = section_summaries
     with patch('torch.distributed.all_gather_object', wraps=orig_all_gather_obj) as mock_all_gather:
-        _ = report_gen.generate_report({}, kernel_summaries=kernel_summaries5_rank0)
-        assert mock_all_gather.call_count == 1  #  new kernel on rank0, so another sync was needed
+        _ = report_gen.generate_report(section_summaries=section_summaries5_rank0)
+        assert mock_all_gather.call_count == 1  #  new section on rank0, so another sync was needed
 
 
 def test_all_gather_object_calls_num():

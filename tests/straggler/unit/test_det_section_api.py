@@ -16,7 +16,6 @@
 import inspect
 
 import pytest
-import torch
 
 from nvidia_resiliency_ext.attribution import straggler
 
@@ -82,52 +81,45 @@ def test_with_block_location_is_used(_straggler_init_shutdown):
 def test_periodic_capture(_straggler_shutdown_at_exit):
     # check that fraction of section entries is monitored with profiling_interval>1
     straggler.Detector.initialize(profiling_interval=2)
-    a = torch.randn(1000, 1000, device="cuda")
-    b = torch.randn(1000, 1000, device="cuda")
-    torch.cuda.synchronize()
-    for _ in range(4):
-        with straggler.Detector.detection_section(name="one"):
-            _ = torch.matmul(a, b)
-    # we should have 2 out of 4 section "one" runs monitored
-    report = straggler.Detector.generate_report()
-    # check kernel stats
-    assert len(report.local_kernel_summaries) == 1  # one kernel on rank0
-    mm_kernel_stats = list(report.local_kernel_summaries.values())[0]
-    assert mm_kernel_stats[straggler.Statistic.NUM] == 2  # 2/4 matmuls were profiled
-    # check stats for section "one"
-    assert len(report.local_section_summaries) == 1  # one section on rank0
-    section_stats = report.local_section_summaries["one"]
-    assert section_stats[straggler.Statistic.NUM] == 2  # 2/4 section runs were benchmarked
-
-
-def test_cuda_profiling_disabled(_straggler_shutdown_at_exit):
-    # check that CUDA kernels are not captured when profile_cuda=False
-    straggler.Detector.initialize(profiling_interval=1)
-    a = torch.randn(1000, 1000, device="cuda")
-    b = torch.randn(1000, 1000, device="cuda")
-    torch.cuda.synchronize()
     for _ in range(4):
         with straggler.Detector.detection_section(name="one", profile_cuda=False):
-            _ = torch.matmul(a, b)
-    # we should have 2 out of 4 section "one" runs monitored
+            pass
     report = straggler.Detector.generate_report()
-    # check kernel stats
-    assert len(report.local_kernel_summaries) == 0  # no kernels on rank0
-    # check stats for section "one"
-    assert len(report.local_section_summaries) == 1  # one section on rank0
-    section_stats = report.local_section_summaries["one"]
-    assert section_stats[straggler.Statistic.NUM] == 4  # 4/4 section runs were benchmarked
+    assert report.local_section_summaries["one"][straggler.Statistic.NUM] == 2
+
+
+def test_cuda_profiling_removed(_straggler_init_shutdown):
+    with pytest.raises(ValueError, match="CUDA kernel profiling has been removed"):
+        with straggler.Detector.detection_section("one", profile_cuda=True):
+            pass
+    with pytest.raises(ValueError, match="CUDA kernel profiling has been removed"):
+        straggler.Detector.wrap_callables([], profile_cuda=True)
 
 
 def test_can_handle_empty_elapseds(_straggler_init_shutdown):
-    # verify that it does not crash when there are no CPU and GPU summaries
-
-    with straggler.Detector.detection_section(
-        name="one",
-        profile_cuda=True,
-    ):
+    assert not straggler.Detector.generate_report().local_section_summaries
+    with straggler.Detector.detection_section("one"):
         pass
-    _ = straggler.Detector.generate_report()
-    # all elapsed for section "one" has been cleaned up during report generation
-    _ = straggler.Detector.generate_report()
-    assert True  # ok if the subsequent generate_report not crashed
+    assert "one" in straggler.Detector.generate_report().local_section_summaries
+    assert not straggler.Detector.generate_report().local_section_summaries
+
+
+def test_section_scores_across_windows(_straggler_init_shutdown, monkeypatch):
+    from nvidia_resiliency_ext.attribution.straggler import straggler as detector_module
+
+    now = 0
+    monkeypatch.setattr(detector_module.time, "perf_counter_ns", lambda: now)
+    for duration in (1_000_000, 2_000_000):
+        with straggler.Detector.detection_section("step"):
+            now += duration
+        report = straggler.Detector.generate_report()
+    assert report.section_individual_perf_scores["step"][0] == 0.5
+    assert report.section_relative_perf_scores["step"][0] == 1.0
+    rank = straggler.StragglerId(0, report.rank_to_node[0])
+    assert report.identify_stragglers() == {
+        "straggler_sections_individual": {"step": {rank}},
+        "straggler_sections_relative": {},
+    }
+    assert not report.identify_stragglers(section_indiv_threshold=0.5)[
+        "straggler_sections_individual"
+    ]

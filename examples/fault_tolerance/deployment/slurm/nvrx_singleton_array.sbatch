@@ -207,8 +207,7 @@ RDZV_CLOSED=${NVRX_JOB_DIR}/control/rdzv_closed
 # level-triggered, so a successor that escaped the scancel would stop itself -- but only if
 # something reliably clears it when a new chain starts, and the sbatch is submittable
 # without submit_chain.sh. A stale flag would then refuse every later run into the same
-# NVRX_WORK_DIR, which is a worse failure than the one it prevents. cancel_chain stays the
-# mechanism; nvrx-watch is the out-of-band backstop for a scancel that failed.
+# NVRX_WORK_DIR, which is a worse failure than the one it prevents.
 NO_RESTART_FLAG=${NVRX_JOB_DIR}/control/no_restart
 
 # The file the progress tracker watches. Normally Megatron's live iteration file, which
@@ -395,9 +394,7 @@ options=" \
 cancel_generation() {
     echo "Cancelling all remaining tasks of array ${SLURM_ARRAY_JOB_ID}."
     if ! scancel "${SLURM_ARRAY_JOB_ID}"; then
-        # Not fatal and not silent: nvrx-watch corrects this state from outside, on a
-        # retrying loop. Swallowing the status here is what made it undiagnosable.
-        echo "WARNING: scancel of this generation failed; nvrx-watch should reconcile."
+        echo "WARNING: scancel failed for array ${SLURM_ARRAY_JOB_ID}. Check squeue for remaining tasks."
     fi
 }
 
@@ -571,8 +568,7 @@ fi
 # Deliberately no scancel here. Task 0's trap already released the pool, and having
 # every other task repeat it aims a burst of up to N scancel RPCs at slurmctld at the
 # one moment it is also processing their mass exit -- N-1 of them no-ops, since the
-# first cancel takes the whole pending set. nvrx-watch covers the case where task 0's
-# own scancel failed, from outside the job and on a retrying loop.
+# first cancel takes the whole pending set.
 #
 # RH_WAIT backstops SIGKILL or a dead node, where neither file will ever appear. Its
 # realistic trigger is a shared-filesystem stall delaying task 0's write.

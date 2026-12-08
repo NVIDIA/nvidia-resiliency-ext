@@ -256,6 +256,81 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # An allocator refusing on its own configured ceiling, which is neither
+        # of the two OOMs above: no process is killed and the kernel records
+        # nothing. The exact wording belongs here rather than in the category
+        # description, so the taxonomy stays about the mechanism and this stays
+        # about the string one framework happens to print.
+        registry_id="allocator_budget_exhausted",
+        pattern=re.compile(
+            r"\bbuffer budget exceeded\b"
+            r"|\bbudget exceeded:\s*request=\d+\b"
+            r"|\bpinned\b.{0,40}\bbudget (?:exceeded|exhausted)\b",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
+        # The filesystem the job writes to is out of room.
+        #
+        # A confirmation rather than a root candidate. The exception that gets
+        # raised is the writer's own wrapper - "An error is caught while
+        # starting worker N" - and this errno is the line that says why. L0
+        # builds its primary from the episode's terminal exception, so the
+        # wrapper is what gets selected and an earlier line cannot displace
+        # it; calling this a root candidate would assert a precedence the
+        # selection does not implement.
+        #
+        # What the role does change is the identity retries are tracked on.
+        # Replayed on the production cycle, L2 grounds
+        # history_identities.primary.root_fingerprint as
+        #   storage_capacity_exhausted:checkpointing_async_ckpt_filesystem_
+        #   async_local_encountered_an_error_errno_122_disk_quota_exceeded
+        # with root_fingerprint_source l0_registry, rather than the
+        # observed:observed_failure:... form L0's own primary carries. Note
+        # what that string still contains: the wrapper's wording is in there
+        # beside the errno, so this does not make the identity independent of
+        # how the writer phrases itself - it makes it recognisable as storage
+        # exhaustion instead of an anonymous observed failure.
+        registry_id="storage_capacity_exhausted",
+        pattern=re.compile(
+            # The errno has to be raised by the checkpoint write, not merely
+            # present in the window. A metrics writer filling a local scratch
+            # path says nothing about whether the checkpoint had room, and
+            # prose asking the model to check that did not hold: given an
+            # unrelated ENOSPC beside a BrokenPipeError on the save path, it
+            # read the capacity error as the cause and returned this category.
+            #
+            # Either order. The writer may name itself first - a
+            # filesystem_async logger raising the errno - or the errno may
+            # come first and the path after it, as in
+            # "[Errno 28] No space left on device: '/lustre/checkpoints/run'".
+            r"(?:checkpoint|ckpt|filesystem_async|torch\.save|state_dict)"
+            r"[^\n]{0,200}?"
+            r"(?:\[Errno 28\]\s*No space left on device"
+            r"|\[Errno 122\]\s*Disk quota exceeded"
+            r"|No space left on device|Disk quota exceeded)"
+            r"|(?:\[Errno 28\]\s*No space left on device"
+            r"|\[Errno 122\]\s*Disk quota exceeded"
+            r"|No space left on device|Disk quota exceeded)"
+            r"[^\n]{0,200}?"
+            r"(?:checkpoint|ckpt|filesystem_async|torch\.save|state_dict)",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
+    ),
+    SignatureRegistryRow(
+        # The container position mismatch a half-written checkpoint leaves
+        # behind. PyTorch prints it as "unexpected pos <offset> vs <offset>",
+        # so the two offsets are what the pattern requires - all 1045
+        # occurrences on the run this was drawn from have that exact shape.
+        # Requiring them keeps prose like "unexpected pos foo vs bar" out and
+        # is clearer than a character window around the words.
+        registry_id="checkpoint_write_truncated",
+        pattern=re.compile(r"\bunexpected pos\s+\d+\s+vs\s+\d+", re.I),
+        role=RegistryRole.CASCADE_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="linux_oom_kill_confirmation",
         pattern=re.compile(
             r"\bDetected\s+\d+\s+oom_kill events\b"
@@ -311,6 +386,12 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
 
 _REGISTRY_TRIGGER_TERMS = (
     "error",
+    "no space left",
+    "disk quota",
+    # Production lines carry an "ERROR:" prefix and would pass on "error"
+    # alone, which is how a rule can look tested while the bare form of the
+    # line it matches never reaches it.
+    "unexpected pos",
     "exception",
     "nccl",
     "checkpoint",
@@ -400,6 +481,9 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
     "host_oom_task_killed": ("out of memory",),
+    "allocator_budget_exhausted": ("budget exceeded", "budget exhausted"),
+    "storage_capacity_exhausted": ("no space left", "disk quota exceeded"),
+    "checkpoint_write_truncated": ("unexpected pos", "inline_container"),
     "linux_oom_kill_confirmation": (
         "oom_kill",
         "oom killed",
