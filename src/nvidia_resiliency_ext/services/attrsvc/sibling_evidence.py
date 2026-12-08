@@ -28,7 +28,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Sequence
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
@@ -256,6 +256,196 @@ def cycle_claim(log_path: str, *, allowed_root: str | None = None) -> CycleClaim
     return CycleClaim(start=start, end=end, earliest=earliest, latest=latest)
 
 
+#: The shapes a timestamp takes in these logs. All of them are the node's own
+#: local clock, which is the point: measured on a real cycle, the application
+#: log, the launcher log and the batch output agree to the second, and the
+#: launcher's recorded cycle bounds are the same clock expressed as UTC. So
+#: lines from different files can be ordered against each other directly,
+#: without converting anything.
+_STAMP_RES = (
+    # "[2026-10-04 00:18:26]" and "[2026-10-04 00:18:26.253492]" - NCCL and
+    # the iteration lines, which is most of what a running cycle writes.
+    re.compile(
+        r"\[(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})[ T]"
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})(?:\.(?P<f>\d+))?\]"
+    ),
+    # "2026-10-04 00:17:26,899" - the launcher log, which stamps every line.
+    re.compile(
+        r"(?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})[ T]"
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})[,.](?P<f>\d+)"
+    ),
+    # "W1004 00:18:14.096000" - torch's glog, month and day without a year.
+    re.compile(
+        r"\b[WEIF](?P<mo>\d{2})(?P<d>\d{2}) "
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})(?:\.(?P<f>\d+))?"
+    ),
+    # "[Oct 04 03:02:14.253889" - slurmstepd, month name and no year.
+    re.compile(
+        r"\[(?P<mon>[A-Z][a-z]{2}) +(?P<d>\d{1,2}) "
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})(?:\.(?P<f>\d+))?"
+    ),
+)
+
+_MONTH_NAMES = {
+    name: number
+    for number, name in enumerate(
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+        start=1,
+    )
+}
+
+#: How far from a probe point to look for a line that carries a stamp. Roughly
+#: a quarter of the lines in a running cycle do, so a miss this wide means the
+#: log has none to find rather than that the probe was unlucky.
+_STAMP_SEARCH_WINDOW = 400
+
+
+def local_timestamp(text: str) -> float | None:
+    """When a line was written, on whatever clock the writer used.
+
+    The year is deliberately not part of the result. Two of these four shapes
+    do not carry one, and every comparison this is used for is within a single
+    cycle, so month-and-day is enough to order them and demanding a year would
+    throw away the two shapes that lack it.
+    """
+
+    for pattern in _STAMP_RES:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        groups = match.groupdict()
+        month = _MONTH_NAMES.get(groups["mon"]) if groups.get("mon") else int(groups["mo"])
+        if not month:
+            continue
+        try:
+            moment = datetime.datetime(
+                2001,
+                month,
+                int(groups["d"]),
+                int(groups["h"]),
+                int(groups["mi"]),
+                int(groups["s"]),
+                tzinfo=datetime.timezone.utc,
+            ).timestamp()
+        except ValueError:
+            continue
+        fraction = groups.get("f") or ""
+        return moment + (int(fraction) / (10 ** len(fraction)) if fraction else 0.0)
+    return None
+
+
+#: Half a year. Two stamps further apart than this, once both are read into
+#: the same reference year, are on opposite sides of a New Year rather than
+#: six months apart - a cycle does not run that long.
+_YEAR_SECONDS = 365 * 86400
+_HALF_YEAR_SECONDS = _YEAR_SECONDS // 2
+
+
+def _aligned(moment: float, reference: float) -> float:
+    """``moment`` moved into the same year as ``reference``.
+
+    Two of the four stamp shapes carry no year, so all of them are read into
+    one. That reverses a cycle which runs through midnight on 31 December: a
+    kill on 1 January reads as eleven months before the lines it followed.
+    Pulling each stamp to the nearest side of the reference restores the
+    order without needing a year the log never wrote.
+    """
+
+    while moment - reference > _HALF_YEAR_SECONDS:
+        moment -= _YEAR_SECONDS
+    while reference - moment > _HALF_YEAR_SECONDS:
+        moment += _YEAR_SECONDS
+    return moment
+
+
+def _first_stamp_from(line_store: Any, index: int, total: int) -> tuple[int, float] | None:
+    """The first stamped line at or after ``index``, within the search window."""
+
+    for probe in range(index, min(total, index + _STAMP_SEARCH_WINDOW) + 1):
+        text = line_store.line(probe)
+        if text is None:
+            return None
+        moment = local_timestamp(text)
+        if moment is not None:
+            return probe, moment
+    return None
+
+
+def _stamped_anchors(line_store: Any, total: int, samples: int = 64) -> list[tuple[int, float]]:
+    """Evenly spaced lines that carry a timestamp, as (line, moment).
+
+    Sampled rather than scanned because these logs reach hundreds of
+    megabytes, and spread across the whole file rather than taken from its
+    ends: a cycle opens with an argument dump and closes with teardown
+    warnings, and neither carries a clock. Deciding from the ends alone
+    concluded that logs with a quarter of their lines stamped had none.
+    """
+
+    anchors: list[tuple[int, float]] = []
+    step = max(1, total // max(samples, 1))
+    for index in range(1, total + 1, step):
+        found = _first_stamp_from(line_store, index, total)
+        if found is not None and (not anchors or found[0] != anchors[-1][0]):
+            anchors.append(found)
+    return anchors
+
+
+def _refine(line_store: Any, when: float, low: int, high: int) -> int:
+    """Walk the bracket for the last line at or before ``when``."""
+
+    best = low + 1
+    for probe in range(low, high + 1):
+        text = line_store.line(probe)
+        if text is None:
+            break
+        moment = local_timestamp(text)
+        if moment is None:
+            continue
+        if _aligned(moment, when) <= when:
+            best = probe + 1
+        else:
+            break
+    return best
+
+
+def insertion_point(line_store: Any, when: float) -> int | None:
+    """The 1-based line the appended block belongs before, or ``None``.
+
+    Anchors are sampled across the file, then the bracket they identify is
+    searched line by line. Timestamps are not perfectly monotonic - thousands
+    of ranks write at once, and 4.3 percent of stamped lines on a measured
+    cycle arrive out of order - but never by more than a second, so treating
+    them as sorted lands within that second of the right place.
+
+    ``None`` when the log carries no timestamp anywhere, which leaves the
+    caller appending at the end as before. A cycle that died in argument
+    parsing is the real case for that, and it has no evidence to interleave.
+    """
+
+    total = getattr(line_store, "line_count", 0) or 0
+    if total <= 0:
+        return None
+    anchors = _stamped_anchors(line_store, total)
+    if not anchors:
+        return None
+
+    if when < _aligned(anchors[0][1], when):
+        return anchors[0][0]
+
+    low_index, high_index = anchors[0][0], anchors[-1][0]
+    for (left, left_moment), (right, _) in zip(anchors, anchors[1:]):
+        if _aligned(left_moment, when) <= when:
+            low_index, high_index = left, right
+
+    if _aligned(anchors[-1][1], when) <= when:
+        # Past the last anchor. Sampling stops short of the end, so the
+        # lines after it still have to be read rather than assumed later:
+        # a kill between the final anchor and the end of the file belongs
+        # before whatever teardown follows it, not after all of it.
+        return _refine(line_store, when, anchors[-1][0], total)
+    return _refine(line_store, when, low_index, high_index)
+
+
 @dataclass(frozen=True)
 class SiblingLine:
     """One line read from a file other than the log under analysis."""
@@ -339,10 +529,29 @@ class SiblingEvidenceSource:
         appended = collect(self.path, self._probes)
         if not appended:
             return base
-        logger.info("appended %d corroborating lines to %s", len(appended), self.path)
+
+        # Where the block belongs in time, not merely where it is convenient
+        # to put it. Appending at the end reads as "and then this happened",
+        # and on a measured cycle the application log went on writing for
+        # another 109 to 429 seconds after the scheduler recorded the kill -
+        # so the end of the buffer is the one place these lines certainly do
+        # not belong. The earliest stamp in the block is the moment it
+        # describes; everything after it in the block is the same event seen
+        # by another rank.
+        moments = [m for m in (local_timestamp(line) for line in appended) if m is not None]
+        insert_at = insertion_point(base.line_store, min(moments)) if moments else None
+        if insert_at is not None:
+            logger.info(
+                "placing %d corroborating lines at line %d of %s, by their own clock",
+                len(appended),
+                insert_at,
+                self.path,
+            )
+        else:
+            logger.info("appended %d corroborating lines to %s", len(appended), self.path)
         return LogSnapshot.from_line_store(
             path=base.path,
-            line_store=AppendedLineStore(base.line_store, appended),
+            line_store=AppendedLineStore(base.line_store, appended, insert_at=insert_at),
             # The byte size stays the source's own. It describes the file, and
             # the appended lines are not in it.
             byte_size=base.byte_size,

@@ -616,9 +616,24 @@ class L0ObservationAccumulator(Sequence[LogLine]):
 
     @property
     def appended_line_count(self) -> int:
-        """Trailing observations a probe added, which did not come from the log."""
+        """Observations a probe added, which did not come from the log."""
 
         return int(getattr(self._line_store, "appended_line_count", 0) or 0)
+
+    @property
+    def appended_line_span(self) -> tuple[int, int] | None:
+        """Which lines those are, inclusive, or ``None`` if there are none.
+
+        Not the last N lines. A probe's block is placed where its own clock
+        says it belongs, so it is usually in the middle and the last N lines
+        are whatever the run wrote after it.
+        """
+
+        span = getattr(self._line_store, "appended_span", None)
+        if span is None:
+            appended = self.appended_line_count
+            return (max(1, len(self) - appended + 1), len(self)) if appended else None
+        return span
 
     def __len__(self) -> int:
         return self._line_store.line_count
@@ -915,17 +930,16 @@ def build_l0_bundle_from_observations(
 def _sibling_evidence(
     observations: L0ObservationAccumulator,
 ) -> tuple[Mapping[str, Any], ...]:
-    """The trailing lines a probe appended, in the order it returned them."""
+    """The lines a probe appended, in the order it returned them."""
 
-    appended = observations.appended_line_count
-    if not appended:
+    span = observations.appended_line_span
+    if span is None:
         return ()
-    total = len(observations)
-    first = max(1, total - appended + 1)
-    texts = observations.text_map(range(first, total + 1))
+    first, last = span
+    texts = observations.text_map(range(first, last + 1))
     return tuple(
         {"line": line_no, "text": texts[line_no]}
-        for line_no in range(first, total + 1)
+        for line_no in range(first, last + 1)
         if line_no in texts
     )
 
