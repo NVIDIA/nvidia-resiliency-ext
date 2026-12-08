@@ -21,6 +21,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
 from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
+from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
 from nvidia_resiliency_ext.services.attrsvc import host_oom
 from nvidia_resiliency_ext.services.attrsvc import slurm_out as slurm_out_reader
 from nvidia_resiliency_ext.services.attrsvc.sibling_evidence import (
@@ -924,3 +925,49 @@ def test_the_bundle_reads_the_block_where_it_was_placed(experiment):
     assert any("oom_kill" in text for text in texts), texts
     assert not any("atexit" in text for text in texts), texts
     assert not any("NoneType" in text for text in texts), texts
+
+
+def test_a_saved_bundle_replays_against_the_log_alone(experiment):
+    """Review on #540: preparation for a replay reads the log without probes.
+
+    The bundle counts the lines a probe added; preparation does not. The two
+    line counts then disagree and the replay is rejected before it starts, on
+    a log that never changed. Reading the bundle back is not enough to show
+    this - it only appears once the replay is actually finalized.
+    """
+
+    _, logs, _ = experiment
+    path = logs / "replayed.log"
+    path.write_text(
+        " 0: [2026-09-15 18:10:00] iteration 100/200\n"
+        " 7: [2026-09-15 18:20:00] Exception ignored in atexit callback\n"
+    )
+    record = " 7: [Sep 15 18:15:00.000000 1 slurmstepd] error: Detected 4 oom_kill events"
+    source = SiblingEvidenceSource(
+        LocalLogSource(str(path)),
+        probes=[
+            lambda _p, **_k: SiblingEvidence(
+                heading="--- the scheduler's own output ---",
+                lines=(SiblingLine(origin="slurm_out/slurm-1_0.out", origin_line=34, text=record),),
+            )
+        ],
+    )
+    widened = source.snapshot()
+    bundle = build_l0_bundle(str(path), source_log=widened)
+    assert bundle.line_count > widened.line_store.base_line_count
+
+    # Replay prepares from the log alone, exactly as the runtime does.
+    finalized = finalize_log_snapshot(
+        source_log=LocalLogSource(str(path)).snapshot(), l0_bundle=bundle
+    )
+
+    assert finalized.source_log.line_count == bundle.line_count
+    # The restored view must resolve the bundle's own line numbers, not just
+    # add up to the same total: every line number in the bundle is a position
+    # in the widened view, so a replay reading the narrow one would resolve
+    # them to whatever the run wrote there instead.
+    first, last = widened.appended_span
+    store = finalized.source_log.line_store
+    block = [store.line(n) or "" for n in range(first, last + 1)]
+    assert any("oom_kill" in text for text in block), block
+    assert not any("atexit" in text for text in block), block
