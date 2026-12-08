@@ -728,3 +728,76 @@ def test_a_replayed_bundle_still_carries_the_appended_lines(experiment, tmp_path
     replayed = read_l0_bundle(str(written), expected_log_path=cycle)
 
     assert replayed.sibling_evidence == bundle.sibling_evidence
+
+
+# --- placing the block by its own clock ---------------------------------
+
+
+def test_the_block_lands_before_the_lines_that_came_after_it(experiment):
+    """The ordering objection on #540, answered with the clock both sides use.
+
+    An OOM record written at 03:02 belongs before teardown written at 03:04,
+    not after it. Appended at the end it read as the last thing that happened,
+    which on a measured cycle was wrong by 109 to 429 seconds.
+    """
+
+    _, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    path = logs / "ordered.log"
+    path.write_text(
+        "\n".join(
+            [
+                " 0: [2026-09-15 18:10:00] iteration 100/200 | elapsed 1.2",
+                " 0: [2026-09-15 18:12:00] iteration 110/200 | elapsed 1.2",
+                " 7: [2026-09-15 18:20:00] Exception ignored in atexit callback",
+                " 7: [2026-09-15 18:21:00] TypeError: 'NoneType' object is not callable",
+            ]
+        )
+        + "\n"
+    )
+    base = LocalLogSource(str(path))
+
+    def probe(_log_path, **_kwargs):
+        return SiblingEvidence(
+            heading="--- the scheduler's own output ---",
+            lines=(
+                SiblingLine(
+                    origin="slurm_out/slurm-1_0.out",
+                    origin_line=34,
+                    text=" 7: [Sep 15 18:15:00.100000 1 slurmstepd] error: Detected 4 oom_kill events",
+                ),
+            ),
+        )
+
+    source = SiblingEvidenceSource(base, probes=[probe])
+    texts = [item.text for item in source.snapshot().line_store.log_lines()]
+
+    record = next(i for i, text in enumerate(texts) if "oom_kill" in text)
+    teardown = next(i for i, text in enumerate(texts) if "atexit" in text)
+    iteration = next(i for i, text in enumerate(texts) if "18:12:00" in text)
+    assert iteration < record < teardown, texts
+    assert cycle  # the fixture's own log is untouched
+
+
+def test_a_log_with_no_clock_keeps_the_block_at_the_end(experiment):
+    """Nothing to place it against, so the old behaviour is the right one."""
+
+    _, logs, _ = experiment
+    path = logs / "unstamped.log"
+    path.write_text(" 0: usage: pretrain.py [-h]\n 0:   [--some-flag SOME_FLAG]\n")
+
+    def probe(_log_path, **_kwargs):
+        return SiblingEvidence(
+            heading="--- the scheduler's own output ---",
+            lines=(
+                SiblingLine(
+                    origin="slurm_out/slurm-1_0.out",
+                    origin_line=34,
+                    text=" 7: [Sep 15 18:15:00.100000 1 slurmstepd] error: Detected 4 oom_kill events",
+                ),
+            ),
+        )
+
+    source = SiblingEvidenceSource(LocalLogSource(str(path)), probes=[probe])
+    texts = [item.text for item in source.snapshot().line_store.log_lines()]
+    assert "oom_kill" in texts[-1], texts
