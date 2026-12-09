@@ -184,7 +184,7 @@
     {
       "id": 31,
       "name": "CPU OOM / Linux OOM killer",
-      "description": "Host memory exhausted: bare 'Killed' on one or more ranks corroborated by a slurmstepd 'Detected N oom_kill events ... Some of the step tasks have been OOM Killed' record (the oom_kill line often appears far below the 'Killed' lines). Host memory exhaustion is deterministic for the same job/config: an unchanged retry is expected to hit the same ceiling unless resources or configuration change.",
+      "description": "Host memory exhausted. Either surface is sufficient on its own. (a) A bare 'Killed' on one or more ranks corroborated by a slurmstepd 'Detected N oom_kill events ... Some of the step tasks have been OOM Killed' record (the oom_kill line often appears far below the 'Killed' lines). (b) The scheduler's own output, read from slurm_out/ and appended to this log: the same oom_kill record together with 'srun: error: <node>: task N: Out Of Memory'. On (b) the application log holds no OOM marker at all - the killed process writes nothing - and what it does end with is interpreter teardown, such as \"TypeError: 'NoneType' object is not callable\", or a peer reporting the connection closed. Those are artifacts of the kill, not its cause. Host memory exhaustion is deterministic for the same job/config: an unchanged retry is expected to hit the same ceiling unless resources or configuration change.",
       "decision": "STOP"
     },
     {

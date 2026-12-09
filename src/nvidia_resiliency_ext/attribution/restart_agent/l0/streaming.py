@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any, Mapping
 
 from ..infrastructure.log_source import (
+    AppendedLineStore,
     ChunkedLogReader,
     DecodedLine,
     IncrementalLineDecoder,
@@ -412,6 +413,7 @@ def finalize_log_snapshot(
             observations=observations,
         )
     else:
+        source_log = _restore_sibling_view(source_log, l0_bundle)
         _validate_replayed_bundle(source_log, l0_bundle)
         bundle = l0_bundle
     l0a_wall_clock_s = clock.monotonic() - l0a_started
@@ -434,6 +436,38 @@ def finalize_log_snapshot(
         precomputed=l0_bundle is not None,
         progressive_metrics={},
         canonical_hash=canonical_l0a_hash(bundle, decision_evidence),
+    )
+
+
+def _restore_sibling_view(source_log: LogSnapshot, bundle: L0Bundle) -> LogSnapshot:
+    """Put back the lines a probe added, so a replay sees what was analysed.
+
+    A bundle built with evidence from beside the log counts those lines, and
+    preparation for a replay reads the log alone. Without this the line
+    counts disagree and the replay is rejected before it starts, on a log
+    that never changed.
+
+    Restoring them is not only about the count. Every line number in the
+    bundle - what L1 cites, what L2 grounds against - is a position in the
+    widened view, so a replay reading the narrow one would resolve them to
+    the wrong text.
+    """
+
+    evidence = getattr(bundle, "sibling_evidence", None) or ()
+    if not evidence or source_log.appended_line_count:
+        return source_log
+    rows = sorted(evidence, key=lambda item: int(item.get("line", 0)))
+    texts = tuple(str(item.get("text") or "") for item in rows)
+    first = int(rows[0].get("line", 0) or 0)
+    if first < 1:
+        return source_log
+    return LogSnapshot.from_line_store(
+        path=source_log.path,
+        line_store=AppendedLineStore(source_log.line_store, texts, insert_at=first),
+        byte_size=source_log.byte_size,
+        source_boundary=source_log.source_boundary,
+        encoding=source_log.encoding,
+        read_mode=source_log.read_mode,
     )
 
 
