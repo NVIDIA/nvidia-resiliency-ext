@@ -36,8 +36,9 @@ node, and the cycle analyzer writes the job-wide summary to the record's
 * ``first_detected_timestamp`` and ``first_detected_nodes``: when, and on which
   nodes (Slurm range format), the end was first observed.
 * ``launcher_end_reports``: the 256 earliest launchers' reports, sorted by detection
-  time, each with ``node_id`` (the host name), ``end_reason``, ``detected_timestamp``,
-  and ``exit_details`` (the failed or stopped workers, with rank monitor timeouts and
+  time, each with ``node_id`` (the short host name, as in ``active_nodes``, with
+  ``_<pid>`` appended when ``NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE`` is set),
+  ``end_reason``, ``detected_timestamp``, and ``exit_details`` (the failed or stopped workers, with rank monitor timeouts and
   sections). Launchers that only followed a peer's restart are omitted.
 
 The end reasons are ``CycleEndReasonWorkerCompleted``, ``CycleEndReasonWorkerFailed``,
@@ -47,8 +48,9 @@ The end reasons are ``CycleEndReasonWorkerCompleted``, ``CycleEndReasonWorkerFai
 ``CycleEndReasonWorkerTerminatedDueToNoProgress``.
 
 Launchers send their end reports on their gRPC data record streams, so end reports also
-need gRPC log aggregation (``--ft-enable-log-server``, on by default with
-``--ft-nvrx-logfile``); without it none are sent. The summary is best effort: it
+need ``--ft-per-cycle-applog-prefix`` and either ``--ft-enable-log-server`` or
+``--ft-nvrx-logfile``. ``--ft-nvrx-logfile`` without ``--ft-per-cycle-applog-prefix``
+raises an error at startup. Without these flags no end reports are sent. The summary is best effort: it
 is written at the first of: every active launcher has reported, 3 minutes after the
 next cycle starts, 1 minute without a new report, or the control host stopping.
 Later reports are dropped with a warning. It stays ``{}`` when no report arrived.
@@ -166,8 +168,10 @@ node-agent waits in the success exit barrier. Until graceful rendezvous shutdown
 is recorded, a STOP can produce ``93`` after local workers have succeeded and
 can stop peers that are still finishing. This accepted change from embedded
 control, together with differing peer exit codes, is described in
-:doc:`deployment`. Future per-cycle ``end_reason`` reporting will consolidate the
-terminal outcomes.
+:doc:`deployment`. Cycle end reports give each launcher's end reason when peer exit
+codes differ. A STOP during the exit barrier is not shown in the end reports of
+launchers already in the barrier, which have reported completion; peers still
+running workers report it.
 
 
 GPU Memory Reclaim

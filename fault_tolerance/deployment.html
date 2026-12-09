@@ -189,9 +189,10 @@ processes, including descendants that created new sessions.</p>
 <li><p><strong>Peer exit codes can differ.</strong> The job-controller keeps TCPStore alive for a
 three-second grace after its rendezvous loop ends. A delayed peer can lose its
 store connection and exit <code class="docutils literal notranslate"><span class="pre">1</span></code> even when the control host returns <code class="docutils literal notranslate"><span class="pre">93</span></code>.
-This does not change the intended singleton-generation handoff. Future per-cycle
-<code class="docutils literal notranslate"><span class="pre">end_reason</span></code> reporting will consolidate these outcomes; matching exit codes
-from every node are not required.</p></li>
+This does not change the intended singleton-generation handoff. Cycle end
+reports (see <a class="reference internal" href="operations.html"><span class="doc">Operations and troubleshooting</span></a>) record each launcher’s end reason, so the cause
+is in the cycle record even when a peer exits <code class="docutils literal notranslate"><span class="pre">1</span></code>; matching exit codes from
+every node are not required.</p></li>
 <li><p><strong>Attribution STOP remains active during successful completion.</strong> The
 job-controller enforces a STOP until graceful rendezvous shutdown is recorded.
 A node-agent whose local workers have succeeded still waits in the existing
@@ -199,30 +200,38 @@ exit barrier before recording that shutdown. A STOP during this interval can
 end the generation with <code class="docutils literal notranslate"><span class="pre">93</span></code>, even if the local agent would otherwise finish
 successfully, and can stop peers that are still finishing. The previous
 colocated launcher stopped checking attribution after detecting local success.
-This is an accepted policy change; no additional completion marker is used.</p></li>
+This is an accepted policy change; no additional completion marker is used.
+The end reports of launchers already in the exit barrier do not show such a STOP:
+they have already reported <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerCompleted</span></code>. Peers still running
+workers report <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerTerminatedByAttribution</span></code>.</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">--standalone</span></code> is a single-node development mode with embedded control and
-local logging. It does not start a supervisor or gRPC aggregators, even if
-<code class="docutils literal notranslate"><span class="pre">--ft-enable-log-server</span></code> is set; configured application and launcher logs are
-written locally. The supervised deployment requires a fixed,
-nonzero rendezvous port. No lifecycle/status IPC or additional public launcher
-command is required. The job-controller is an internal supervisor-owned child;
-external control uses the same supervisor through <code class="docutils literal notranslate"><span class="pre">--ft-control-only</span></code>. Service auto-restart, reconnection, and state recovery
-remain separate work; a separate cycle-analyzer process is not started here.</p>
+local logging. It does not start a supervisor, gRPC aggregators, or a cycle
+analyzer, even if <code class="docutils literal notranslate"><span class="pre">--ft-enable-log-server</span></code> or <code class="docutils literal notranslate"><span class="pre">--ft-cycle-info-dir</span></code> is set;
+configured application and launcher logs are written locally, and no cycle
+records are written.</p>
+<p>The supervised deployment requires a fixed, nonzero rendezvous port. No
+lifecycle/status IPC or additional public launcher command is required. The
+job-controller is an internal supervisor-owned child; external control uses the
+same supervisor through <code class="docutils literal notranslate"><span class="pre">--ft-control-only</span></code>. Service auto-restart,
+reconnection, and state recovery remain separate work.</p>
 </section>
 <section id="external-cpu-control-host">
 <h2>External CPU control host<a class="headerlink" href="#external-cpu-control-host" title="Link to this heading"></a></h2>
 <p>Run <code class="docutils literal notranslate"><span class="pre">ft_launcher</span> <span class="pre">--ft-control-only</span></code> on the external CPU host. It starts the
-same supervisor, job-controller, configured gRPC aggregators, and managed
-attribution service, without a node-agent, training workers, or rank monitors.
+same supervisor, job-controller, configured gRPC aggregators, managed attribution
+service, and cycle analyzer (with <code class="docutils literal notranslate"><span class="pre">--ft-cycle-info-dir</span></code> and
+<code class="docutils literal notranslate"><span class="pre">--ft-cycle-info-job-id</span></code>, see below), without a node-agent, training workers, or
+rank monitors.
 No training command is required. <code class="docutils literal notranslate"><span class="pre">--nnodes</span></code> counts only compute nodes; the
 control host does not participate in the compute rendezvous. Compute nodes
 continue to run <code class="docutils literal notranslate"><span class="pre">ft_launcher</span></code> with the control endpoint and <code class="docutils literal notranslate"><span class="pre">is_host=false</span></code>.</p>
 <div class="highlight-text notranslate"><div class="highlight"><pre><span></span>External CPU host                     Compute nodes
-ft_launcher (supervisor)               ft_launcher (node agent)
+ft_launcher (supervisor)              ft_launcher (node agent)
 +-- job-controller                    +-- training workers
-+-- gRPC root / leaves (if enabled)    +-- rank monitors / local helpers
++-- gRPC root / leaves (if enabled)   +-- rank monitors / local helpers
 +-- managed attribution (if enabled)
++-- cycle analyzer (with --ft-cycle-info-dir and --ft-cycle-info-job-id)
 </pre></div>
 </div>
 <p>For example, with training job ID <code class="docutils literal notranslate"><span class="pre">12345</span></code> and a reachable CPU host named

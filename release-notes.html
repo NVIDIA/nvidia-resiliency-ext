@@ -171,8 +171,9 @@ process on the control host.</p></li>
 <li><p>Cycle end reports: with <code class="docutils literal notranslate"><span class="pre">--ft-cycle-info-dir</span></code>, each launcher also reports how the
 cycle ended on its node, and the record’s new <code class="docutils literal notranslate"><span class="pre">end_report</span></code> field holds the job-wide summary:
 the end reason, the nodes that first observed the end and when, and each
-launcher’s report with its failed or stopped workers. Requires gRPC log
-aggregation. Known limitation: with leaf log servers (<code class="docutils literal notranslate"><span class="pre">--ft-log-aggregator-count</span></code>
+launcher’s report with its failed or stopped workers. Requires
+<code class="docutils literal notranslate"><span class="pre">--ft-per-cycle-applog-prefix</span></code> and either <code class="docutils literal notranslate"><span class="pre">--ft-enable-log-server</span></code> or
+<code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code>. Known limitation: with leaf log servers (<code class="docutils literal notranslate"><span class="pre">--ft-log-aggregator-count</span></code>
 greater than 1, the automatic default for large jobs), the last cycle’s reports can
 be missing, as a leaf stops reading the launchers’ streams as soon as the job ends.
 See <a class="reference internal" href="fault_tolerance/operations.html"><span class="std std-doc">operations</span></a>.</p></li>

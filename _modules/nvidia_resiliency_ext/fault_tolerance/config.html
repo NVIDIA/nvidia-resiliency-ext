@@ -187,8 +187,8 @@
 <span class="sd">      - `attribution_export_url` [str] complete export posting URL for</span>
 <span class="sd">        launcher-managed attribution service postprocessing.</span>
 
-<span class="sd">    * `cycle_info_dir` [str|None] Full path to the NVRx cycle info directory (e.g.</span>
-<span class="sd">      &lt;base&gt;/nvrx/). If set, the rendezvous host writes cycle info JSON files and</span>
+<span class="sd">    * `cycle_info_dir` [str|None] Full path to the NVRx cycle info directory.</span>
+<span class="sd">      If set, the cycle analyzer (on the control host) writes cycle info JSON files and</span>
 <span class="sd">      the cycle_info.&lt;job_id&gt;.current symlink there. The workload receives the path</span>
 <span class="sd">      to the current cycle file via NVRX_CURRENT_CYCLE_INFO. If set, each launcher also</span>
 <span class="sd">      records how each cycle ended on it (its end report: the end reason and the local</span>

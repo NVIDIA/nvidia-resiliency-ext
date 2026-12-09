@@ -187,8 +187,8 @@ record it without terminating) or <cite>no-restart</cite> (end the job, no reque
 launcher-managed attribution service postprocessing.</p></li>
 </ul>
 </li>
-<li><p><cite>cycle_info_dir</cite> [str|None] Full path to the NVRx cycle info directory (e.g.
-&lt;base&gt;/nvrx/). If set, the rendezvous host writes cycle info JSON files and
+<li><p><cite>cycle_info_dir</cite> [str|None] Full path to the NVRx cycle info directory.
+If set, the cycle analyzer (on the control host) writes cycle info JSON files and
 the cycle_info.&lt;job_id&gt;.current symlink there. The workload receives the path
 to the current cycle file via NVRX_CURRENT_CYCLE_INFO. If set, each launcher also
 records how each cycle ended on it (its end report: the end reason and the local

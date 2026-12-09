@@ -136,8 +136,9 @@ otherwise the end reason of the first launcher that observed the end.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">first_detected_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code>: when, and on which
 nodes (Slurm range format), the end was first observed.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code>: the 256 earliest launchers’ reports, sorted by detection
-time, each with <code class="docutils literal notranslate"><span class="pre">node_id</span></code> (the host name), <code class="docutils literal notranslate"><span class="pre">end_reason</span></code>, <code class="docutils literal notranslate"><span class="pre">detected_timestamp</span></code>,
-and <code class="docutils literal notranslate"><span class="pre">exit_details</span></code> (the failed or stopped workers, with rank monitor timeouts and
+time, each with <code class="docutils literal notranslate"><span class="pre">node_id</span></code> (the short host name, as in <code class="docutils literal notranslate"><span class="pre">active_nodes</span></code>, with
+<code class="docutils literal notranslate"><span class="pre">_&lt;pid&gt;</span></code> appended when <code class="docutils literal notranslate"><span class="pre">NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE</span></code> is set),
+<code class="docutils literal notranslate"><span class="pre">end_reason</span></code>, <code class="docutils literal notranslate"><span class="pre">detected_timestamp</span></code>, and <code class="docutils literal notranslate"><span class="pre">exit_details</span></code> (the failed or stopped workers, with rank monitor timeouts and
 sections). Launchers that only followed a peer’s restart are omitted.</p></li>
 </ul>
 <p>The end reasons are <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerCompleted</span></code>, <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerFailed</span></code>,
@@ -146,8 +147,9 @@ sections). Launchers that only followed a peer’s restart are omitted.</p></li>
 <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerTerminatedByAttribution</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerTerminatedDueToNoProgress</span></code>.</p>
 <p>Launchers send their end reports on their gRPC data record streams, so end reports also
-need gRPC log aggregation (<code class="docutils literal notranslate"><span class="pre">--ft-enable-log-server</span></code>, on by default with
-<code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code>); without it none are sent. The summary is best effort: it
+need <code class="docutils literal notranslate"><span class="pre">--ft-per-cycle-applog-prefix</span></code> and either <code class="docutils literal notranslate"><span class="pre">--ft-enable-log-server</span></code> or
+<code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code>. <code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code> without <code class="docutils literal notranslate"><span class="pre">--ft-per-cycle-applog-prefix</span></code>
+raises an error at startup. Without these flags no end reports are sent. The summary is best effort: it
 is written at the first of: every active launcher has reported, 3 minutes after the
 next cycle starts, 1 minute without a new report, or the control host stopping.
 Later reports are dropped with a warning. It stays <code class="docutils literal notranslate"><span class="pre">{}</span></code> when no report arrived.
@@ -255,8 +257,10 @@ node-agent waits in the success exit barrier. Until graceful rendezvous shutdown
 is recorded, a STOP can produce <code class="docutils literal notranslate"><span class="pre">93</span></code> after local workers have succeeded and
 can stop peers that are still finishing. This accepted change from embedded
 control, together with differing peer exit codes, is described in
-<a class="reference internal" href="deployment.html"><span class="doc">Multinode deployment</span></a>. Future per-cycle <code class="docutils literal notranslate"><span class="pre">end_reason</span></code> reporting will consolidate the
-terminal outcomes.</p>
+<a class="reference internal" href="deployment.html"><span class="doc">Multinode deployment</span></a>. Cycle end reports give each launcher’s end reason when peer exit
+codes differ. A STOP during the exit barrier is not shown in the end reports of
+launchers already in the barrier, which have reported completion; peers still
+running workers report it.</p>
 </section>
 <section id="gpu-memory-reclaim">
 <h2>GPU Memory Reclaim<a class="headerlink" href="#gpu-memory-reclaim" title="Link to this heading"></a></h2>
