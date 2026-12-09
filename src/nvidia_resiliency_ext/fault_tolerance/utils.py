@@ -664,6 +664,12 @@ def _numbers_to_slurm_ranges(numbers: list[int], pad: int) -> list[str]:
     return ranges
 
 
+def short_hostname(addr: str) -> str:
+    """The node name of a host name or FQDN: its first component (before '.'), e.g.
+    "node001.cluster.com" -> "node001"."""
+    return addr.split(".")[0].strip()
+
+
 def hostnames_to_slurm_nodelist(addrs: list) -> str:
     """Convert a list of node addresses (hostnames or FQDNs) to SLURM node range format.
 
@@ -680,7 +686,7 @@ def hostnames_to_slurm_nodelist(addrs: list) -> str:
     """
     if not addrs:
         return ""
-    short_names = [a.split(".")[0].strip() for a in addrs if a]
+    short_names = [short_hostname(a) for a in addrs if a]
     if not short_names:
         return ""
 
@@ -715,7 +721,7 @@ def slurm_sort_addrs(addrs: list) -> list:
     """
 
     def _sort_key(addr: str):
-        short = addr.split(".")[0].strip()
+        short = short_hostname(addr)
         p = _parse_hostname_prefix_suffix(short)
         return (0, p[0], p[1]) if p else (1, short, 0)
 

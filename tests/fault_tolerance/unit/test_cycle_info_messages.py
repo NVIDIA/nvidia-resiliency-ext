@@ -246,16 +246,22 @@ class TestNodeCycleEndReport:
 
 
 class TestNodeId:
-    def test_one_launcher_per_host_is_its_host_name(self, monkeypatch):
+    def test_one_launcher_per_host_is_its_short_host_name(self, monkeypatch):
         monkeypatch.delenv(MULTI_LAUNCHERS_PER_NODE_ENV, raising=False)
-        assert launcher_node_id("node0.cluster", pid=1234) == "node0.cluster"
+        assert launcher_node_id("node0.cluster", pid=1234) == "node0"
+        assert launcher_node_id("node0", pid=1234) == "node0"
         monkeypatch.setenv(MULTI_LAUNCHERS_PER_NODE_ENV, "0")
-        assert launcher_node_id("node0.cluster", pid=1234) == "node0.cluster"
+        assert launcher_node_id("node0.cluster", pid=1234) == "node0"
 
     def test_several_launchers_per_host_add_the_pid(self, monkeypatch):
         monkeypatch.setenv(MULTI_LAUNCHERS_PER_NODE_ENV, "1")
-        assert launcher_node_id("node0.cluster", pid=1234) == "node0.cluster_1234"
+        assert launcher_node_id("node0.cluster", pid=1234) == "node0_1234"
         assert launcher_node_id("node0") == f"node0_{os.getpid()}"
+
+    def test_matches_active_nodes(self, monkeypatch):
+        monkeypatch.delenv(MULTI_LAUNCHERS_PER_NODE_ENV, raising=False)
+        node_ids = [launcher_node_id(host) for host in ("node001.cluster", "node002.cluster")]
+        assert node_ids == active_hosts(START)
 
 
 def test_active_launchers_are_one_per_active_rank():

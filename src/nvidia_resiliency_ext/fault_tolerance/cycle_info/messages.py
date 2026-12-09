@@ -29,6 +29,7 @@ from ..utils import (
     parse_bool_env,
     range_str_to_ranks,
     ranks_to_range_str,
+    short_hostname,
     slurm_nodelist_to_hostnames,
     slurm_sort_addrs,
 )
@@ -132,12 +133,13 @@ MULTI_LAUNCHERS_PER_NODE_ENV = "NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE"
 
 
 def launcher_node_id(host: str, pid: Optional[int] = None) -> str:
-    """The node_id of a launcher on `host`: the host name, or "<host>_<pid>" (by default
-    this process's pid) when several launchers may share a host
-    (NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE)."""
+    """The node_id of a launcher on `host` (a host name or FQDN): the short host name, as in
+    active_nodes, or "<short host name>_<pid>" (by default this process's pid) when several
+    launchers may share a host (NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE)."""
+    name = short_hostname(host)
     if parse_bool_env(MULTI_LAUNCHERS_PER_NODE_ENV):
-        return f"{host}_{os.getpid() if pid is None else pid}"
-    return host
+        return f"{name}_{os.getpid() if pid is None else pid}"
+    return name
 
 
 def build_node_cycle_end_report(
