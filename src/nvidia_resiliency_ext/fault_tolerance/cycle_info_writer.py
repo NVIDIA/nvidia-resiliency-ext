@@ -137,14 +137,14 @@ class _CycleInfoTask:
 
 class CycleInfoWriter:
     """
-    Writes NVRx cycle info JSON files under <base_dir>/nvrx/ on a dedicated thread.
+    Writes NVRx cycle info JSON files in cycle_info_dir on a dedicated thread.
 
     The rendezvous host should call write_cycle_start() after rendezvous and
     update_cycle_end() when the cycle ends.
     """
 
     def __init__(self, cycle_info_dir: str) -> None:
-        """Initialize with the full path to the cycle info directory (e.g. <base>/nvrx/)."""
+        """Initialize with the cycle info directory."""
         if not cycle_info_dir or not cycle_info_dir.strip():
             raise ValueError("cycle_info_dir must be non-empty")
         self._nvrx_dir = os.path.abspath(cycle_info_dir.rstrip("/"))

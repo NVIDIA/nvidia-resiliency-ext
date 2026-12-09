@@ -21,7 +21,7 @@ service CycleInfoService {
   // Sent by the store host once per cycle, when it closes the rendezvous round.
   rpc PublishCycleInfo(NVRxCycleInfo) returns (PublishResponse);
 
-  // Sent by the store host once per cycle, when it the cycle ends.
+  // Sent by the store host once per cycle, when the cycle ends.
   rpc UpdateCycleInfo(NVRxCycleInfo) returns (PublishResponse);
 
   // Sent by each launcher, when the cycle ends for it.
@@ -29,9 +29,10 @@ service CycleInfoService {
 }
 
 // NVRxCycleInfo describes a single NVRx cycle for a Slurm job.
-// Serialized as JSON and stored in cycle_info.<job_id>.<attempt>.<cycleXX>
-// under <base_dir>/nvrx/. The workload reads the current cycle via
-// cycle_info.<job_id>.current symlink (see NVRX_CYCLE_INFO_DIR env).
+// Serialized as JSON and stored in cycle_info.<job_id>.<attempt>.<cycle>
+// (e.g. cycle_info.12345.0.3) directly in --ft-cycle-info-dir. The
+// cycle_info.<job_id>.current symlink there points to the latest cycle's file;
+// workers get its full path in the NVRX_CURRENT_CYCLE_INFO env var.
 message NVRxCycleInfo {
   // Slurm job id (or Slurm array job id)
   string job_id = 1;
@@ -125,8 +126,9 @@ message NodeCycleEndReport {
   // Cycle number (0-based)
   uint32 cycle_number = 3;
 
-  // Identifies the launcher: its host name, or "<host name>_<launcher pid>" when several
-  // launchers may share a host (NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE, for simulations)
+  // Identifies the launcher: its short host name (without domain, as in active_nodes), or
+  // "<short host name>_<launcher pid>" when several launchers may share a host
+  // (NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE, for simulations)
   string node_id = 4;
 
   // Why the cycle ended on this launcher (see EndReason)

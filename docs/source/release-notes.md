@@ -22,8 +22,9 @@ NVIDIA Resiliency Extension is a Python package for framework developers and use
 - Cycle end reports: with `--ft-cycle-info-dir`, each launcher also reports how the
   cycle ended on its node, and the record's new `end_report` field holds the job-wide summary:
   the end reason, the nodes that first observed the end and when, and each
-  launcher's report with its failed or stopped workers. Requires gRPC log
-  aggregation. Known limitation: with leaf log servers (`--ft-log-aggregator-count`
+  launcher's report with its failed or stopped workers. Requires
+  `--ft-per-cycle-applog-prefix` and either `--ft-enable-log-server` or
+  `--ft-nvrx-logfile`. Known limitation: with leaf log servers (`--ft-log-aggregator-count`
   greater than 1, the automatic default for large jobs), the last cycle's reports can
   be missing, as a leaf stops reading the launchers' streams as soon as the job ends.
   See [operations](fault_tolerance/operations.rst).

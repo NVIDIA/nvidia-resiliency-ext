@@ -105,8 +105,8 @@ class FaultToleranceConfig:
       - `attribution_export_url` [str] complete export posting URL for
         launcher-managed attribution service postprocessing.
 
-    * `cycle_info_dir` [str|None] Full path to the NVRx cycle info directory (e.g.
-      <base>/nvrx/). If set, the rendezvous host writes cycle info JSON files and
+    * `cycle_info_dir` [str|None] Full path to the NVRx cycle info directory.
+      If set, the cycle analyzer (on the control host) writes cycle info JSON files and
       the cycle_info.<job_id>.current symlink there. The workload receives the path
       to the current cycle file via NVRX_CURRENT_CYCLE_INFO. If set, each launcher also
       records how each cycle ended on it (its end report: the end reason and the local

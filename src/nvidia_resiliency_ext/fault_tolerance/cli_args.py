@@ -303,10 +303,12 @@ def add_log_funnel_args(
         default=60.0,
         dest="ft_log_server_graceful_shutdown_timeout",
         help="Maximum seconds to wait for clients during gRPC server graceful shutdown (only used if --ft-enable-log-server is enabled). "
-        "When store host exits, server will continue accepting logs from other ranks for up to this timeout "
-        "or until all clients disconnect, whichever comes first. This ensures other nodes can flush their final logs. "
-        "When --ft-log-aggregator-count>1, each leaf uses this timeout; the root log server uses 2x so leaves can finish "
-        "waiting for downstream clients and drain to root first. "
+        "When the store host exits, the log server keeps reading its open client streams for up to this timeout "
+        "or until all clients disconnect, whichever comes first, so other nodes can flush their final logs. "
+        "When --ft-log-aggregator-count>1, a leaf instead stops reading its clients' streams as soon as it is "
+        "told to stop: what a client had sent and the leaf had not read yet is dropped, including the last "
+        "cycle end reports. The leaf then forwards what it had queued to the root for up to this timeout "
+        "plus 5 seconds; the root uses 2x this timeout so it outlasts that. "
         "Default: 60.0",
     )
 
@@ -423,7 +425,7 @@ def _add_cycle_info_arg(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         dest="ft_cycle_info_dir",
-        help="Full path to NVRx cycle info directory (e.g. <base>/nvrx/). The control host "
+        help="Full path to NVRx cycle info directory. The control host "
         "writes cycle_info.<job_id>.<attempt>.<cycle> and symlink "
         "cycle_info.<job_id>.current there. Workload receives current cycle file path via "
         "NVRX_CURRENT_CYCLE_INFO env. Each launcher also reports how each cycle ended on it "

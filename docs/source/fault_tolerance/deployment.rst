@@ -96,9 +96,10 @@ Two differences from the previous colocated launcher are accepted:
 * **Peer exit codes can differ.** The job-controller keeps TCPStore alive for a
   three-second grace after its rendezvous loop ends. A delayed peer can lose its
   store connection and exit ``1`` even when the control host returns ``93``.
-  This does not change the intended singleton-generation handoff. Future per-cycle
-  ``end_reason`` reporting will consolidate these outcomes; matching exit codes
-  from every node are not required.
+  This does not change the intended singleton-generation handoff. Cycle end
+  reports (see :doc:`operations`) record each launcher's end reason, so the cause
+  is in the cycle record even when a peer exits ``1``; matching exit codes from
+  every node are not required.
 * **Attribution STOP remains active during successful completion.** The
   job-controller enforces a STOP until graceful rendezvous shutdown is recorded.
   A node-agent whose local workers have succeeded still waits in the existing
@@ -107,22 +108,30 @@ Two differences from the previous colocated launcher are accepted:
   successfully, and can stop peers that are still finishing. The previous
   colocated launcher stopped checking attribution after detecting local success.
   This is an accepted policy change; no additional completion marker is used.
+  The end reports of launchers already in the exit barrier do not show such a STOP:
+  they have already reported ``CycleEndReasonWorkerCompleted``. Peers still running
+  workers report ``CycleEndReasonWorkerTerminatedByAttribution``.
 
 ``--standalone`` is a single-node development mode with embedded control and
-local logging. It does not start a supervisor or gRPC aggregators, even if
-``--ft-enable-log-server`` is set; configured application and launcher logs are
-written locally. The supervised deployment requires a fixed,
-nonzero rendezvous port. No lifecycle/status IPC or additional public launcher
-command is required. The job-controller is an internal supervisor-owned child;
-external control uses the same supervisor through ``--ft-control-only``. Service auto-restart, reconnection, and state recovery
-remain separate work; a separate cycle-analyzer process is not started here.
+local logging. It does not start a supervisor, gRPC aggregators, or a cycle
+analyzer, even if ``--ft-enable-log-server`` or ``--ft-cycle-info-dir`` is set;
+configured application and launcher logs are written locally, and no cycle
+records are written.
+
+The supervised deployment requires a fixed, nonzero rendezvous port. No
+lifecycle/status IPC or additional public launcher command is required. The
+job-controller is an internal supervisor-owned child; external control uses the
+same supervisor through ``--ft-control-only``. Service auto-restart,
+reconnection, and state recovery remain separate work.
 
 External CPU control host
 --------------------------
 
 Run ``ft_launcher --ft-control-only`` on the external CPU host. It starts the
-same supervisor, job-controller, configured gRPC aggregators, and managed
-attribution service, without a node-agent, training workers, or rank monitors.
+same supervisor, job-controller, configured gRPC aggregators, managed attribution
+service, and cycle analyzer (with ``--ft-cycle-info-dir`` and
+``--ft-cycle-info-job-id``, see below), without a node-agent, training workers, or
+rank monitors.
 No training command is required. ``--nnodes`` counts only compute nodes; the
 control host does not participate in the compute rendezvous. Compute nodes
 continue to run ``ft_launcher`` with the control endpoint and ``is_host=false``.
@@ -130,10 +139,11 @@ continue to run ``ft_launcher`` with the control endpoint and ``is_host=false``.
 .. code-block:: text
 
    External CPU host                     Compute nodes
-   ft_launcher (supervisor)               ft_launcher (node agent)
+   ft_launcher (supervisor)              ft_launcher (node agent)
    +-- job-controller                    +-- training workers
-   +-- gRPC root / leaves (if enabled)    +-- rank monitors / local helpers
+   +-- gRPC root / leaves (if enabled)   +-- rank monitors / local helpers
    +-- managed attribution (if enabled)
+   +-- cycle analyzer (with --ft-cycle-info-dir and --ft-cycle-info-job-id)
 
 For example, with training job ID ``12345`` and a reachable CPU host named
 ``cpu-control``:
