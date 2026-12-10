@@ -4,9 +4,16 @@
 import pytest
 
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
+    RoundMembership,
+    encode_round_membership,
+    parse_round_membership,
     rdzv_config_get_as_bool,
     rdzv_config_get_as_float,
     rdzv_config_get_as_int,
+    rendezvous_store_prefix,
+    round_done_key,
+    round_membership_key,
+    shutdown_key,
 )
 
 
@@ -50,3 +57,25 @@ def test_rdzv_config_get_as_float_casts_values_and_uses_default():
 def test_rdzv_config_get_as_float_rejects_invalid_values():
     with pytest.raises(ValueError, match="valid float"):
         rdzv_config_get_as_float({"join_timeout": "slow"}, "join_timeout")
+
+
+def test_store_keys_share_the_rendezvous_prefix():
+    assert rendezvous_store_prefix("run") == "ft_rendezvous_barrier:run"
+    assert shutdown_key("run") == "ft_rendezvous_barrier:run:shutdown"
+    assert round_done_key("run", 3) == "ft_rendezvous_barrier:run:round_done_3"
+    assert round_membership_key("run", 3) == "ft_rendezvous_barrier:run:round_membership_3"
+
+
+def test_round_membership_round_trips_with_repeated_nodes():
+    membership = RoundMembership(active_nodes=["host", "host"], active_ranks=[1, 0])
+    assert parse_round_membership(encode_round_membership(membership)) == membership
+
+
+def test_round_membership_ignores_added_fields():
+    value = '{"active_nodes":["a"],"active_ranks":[0],"later_field":1}'
+    assert parse_round_membership(value) == RoundMembership(["a"], [0])
+
+
+def test_round_membership_rejects_lists_of_different_lengths():
+    with pytest.raises(ValueError, match="same length"):
+        parse_round_membership('{"active_nodes":["a","b"],"active_ranks":[0]}')

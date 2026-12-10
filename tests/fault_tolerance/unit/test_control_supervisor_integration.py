@@ -213,13 +213,30 @@ def test_cuda_gdb_mode_allows_supervised_training(launchers, tmp_path, mode, dum
 
 def test_worker_restart_does_not_restart_supervisor_or_control(launchers, tmp_path):
     attempts = tmp_path / "attempts"
+    port = _ports(1)
     source = (
-        "import sys; from pathlib import Path; "
+        "import os, sys; from datetime import timedelta; from pathlib import Path; "
+        "from torch.distributed import TCPStore; "
+        "from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import "
+        "parse_round_membership, round_done_key, round_membership_key; "
+        f"store=TCPStore('127.0.0.1', {port}, is_master=False, timeout=timedelta(seconds=5)); "
+        "run_id=os.environ['TORCHELASTIC_RUN_ID']; "
+        "cycle=int(os.environ['TORCHELASTIC_RESTART_COUNT']); "
+        "membership=parse_round_membership(store.get(round_membership_key(run_id, cycle))); "
+        "assert store.get(round_done_key(run_id, cycle)) == b'1'; "
+        "assert membership.active_ranks == [0]; "
         f"p=Path({str(attempts)!r}); first=not p.exists(); "
         "p.write_text(p.read_text()+'retry\\n' if not first else 'initial\\n'); "
         "sys.exit(1 if first else 0)"
     )
-    proc, console = launchers(["--max-restarts=1"], source)
+    proc, console = launchers(
+        [
+            "--max-restarts=1",
+            f"--rdzv-endpoint=127.0.0.1:{port}",
+            "--rdzv-conf=is_host=true",
+        ],
+        source,
+    )
     assert proc.wait(timeout=35) == 0, console.read_text()
     assert attempts.read_text().splitlines() == ["initial", "retry"]
     output = console.read_text()

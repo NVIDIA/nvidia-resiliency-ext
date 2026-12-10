@@ -26,6 +26,7 @@ These tests focus on:
 8. Infrastructure rank handling
 """
 
+import json
 import os
 import signal
 import threading
@@ -62,6 +63,11 @@ from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
     _PreviousActiveLastCallGate,
     _RendezvousBarrierState,
     _StaleRendezvousRoundError,
+)
+from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
+    RoundMembership,
+    parse_round_membership,
+    round_membership_key,
 )
 from nvidia_resiliency_ext.fault_tolerance.segment_health_check import SegmentHealthCheck
 from nvidia_resiliency_ext.fault_tolerance.utils import range_str_to_ranks
@@ -1538,14 +1544,29 @@ class GroupRankAssignmentTest(TestCase):
             state._pack_participant_value(train_1, 1, "none", 0),
         )
 
-        closed_round = state.close_current_round_as_host(
-            _NodeDesc("control", 10, 0),
-            min_nodes=2,
-            max_nodes=2,
-            segment_check_interval=_test_segment_check_interval(),
-        )
+        publish = state._publish_round_membership
+
+        def verify_release_before_publish(round_id):
+            self.assertEqual(self.store.get(state.round_done_key), b"1")
+            publish(round_id)
+
+        with patch.object(state, "_publish_round_membership", verify_release_before_publish):
+            closed_round = state.close_current_round_as_host(
+                _NodeDesc("control", 10, 0),
+                min_nodes=2,
+                max_nodes=2,
+                segment_check_interval=_test_segment_check_interval(),
+            )
 
         self.assertEqual(closed_round, 0)
+        self.assertEqual(
+            json.loads(self.store.get(f"{prefix}:round_membership_0")),
+            {"active_nodes": ["node_a", "node_b"], "active_ranks": [0, 1]},
+        )
+        self.assertEqual(
+            parse_round_membership(self.store.get(round_membership_key(self.run_id, 0))),
+            RoundMembership(active_nodes=["node_a", "node_b"], active_ranks=[0, 1]),
+        )
         self.assertEqual(state._round, 0)
         self.assertEqual(int(self.store.get(join_count_key).decode("utf-8")), 2)
         self.assertFalse(self.store.check([f"{prefix}:slot_3"]))
@@ -1554,6 +1575,50 @@ class GroupRankAssignmentTest(TestCase):
         self.assertEqual((rank_0, rank_1), (0, 1))
         self.assertEqual((total_0, total_1), (2, 2))
         self.assertEqual((round_0, round_1), (0, 0))
+
+    def _close_round_as_control_host(self, train_0, train_1):
+        """Close round 0 as the control host with two joined participants; returns the state."""
+        state = _RendezvousBarrierState(
+            store=self.store,
+            run_id=self.run_id,
+            is_store_host=True,
+            join_timeout_seconds=TEST_JOIN_TIMEOUT_SECS,
+        )
+        self.store.add(state.join_count_key, 2)
+        for slot, (node, infra_rank) in enumerate(((train_0, 0), (train_1, 1)), start=1):
+            self.store.set(
+                f"{state.prefix}:slot_{slot}",
+                state._pack_participant_value(node, infra_rank, "none", 0),
+            )
+        state.close_current_round_as_host(
+            _NodeDesc("control", 10, 0),
+            min_nodes=2,
+            max_nodes=2,
+            segment_check_interval=_test_segment_check_interval(),
+        )
+        return state
+
+    def test_round_membership_allows_launchers_sharing_a_node(self):
+        """Simulation runs several launchers on one node; the membership keeps both."""
+        with patch.dict(os.environ, {"NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE": "1"}):
+            self._close_round_as_control_host(
+                _NodeDesc("localhost", 100, 0), _NodeDesc("localhost", 101, 0)
+            )
+        membership = parse_round_membership(self.store.get(round_membership_key(self.run_id, 0)))
+        self.assertEqual(membership.active_nodes, ["localhost", "localhost"])
+        self.assertEqual(sorted(membership.active_ranks), [0, 1])
+
+    def test_round_membership_failure_does_not_fail_the_round(self):
+        """A failed membership write is logged; the round is still released."""
+        with patch(
+            "nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier.encode_round_membership",
+            side_effect=RuntimeError("boom"),
+        ):
+            state = self._close_round_as_control_host(
+                _NodeDesc("node_a", 100, 0), _NodeDesc("node_b", 101, 0)
+            )
+        self.assertEqual(self.store.get(state.round_done_key), b"1")
+        self.assertFalse(self.store.check([round_membership_key(self.run_id, 0)]))
 
     def _close_round_with_publisher(self, publisher, cycle_log_prefix=None):
         """Close round 0 as the control host with two joined nodes; returns the state."""
