@@ -31,15 +31,20 @@ With ``--ft-cycle-info-dir``, each launcher also reports how the cycle ended on 
 node, and the cycle analyzer writes the job-wide summary to the record's
 ``end_report``:
 
-* ``end_reason``: ``CycleEndReasonWorkerCompleted`` when every launcher completed,
-  otherwise the end reason of the first launcher that observed the end.
+* ``end_reason``: ``CycleEndReasonWorkerCompleted`` when every launcher that reported
+  completed, otherwise the end reason of the first launcher that observed the end (its
+  workers failed or were stopped). It is concluded from every report received, including
+  those ``launcher_end_reports`` leaves out.
 * ``first_detected_timestamp`` and ``first_detected_nodes``: when, and on which
   nodes (Slurm range format), the end was first observed.
-* ``launcher_end_reports``: the 256 earliest launchers' reports, sorted by detection
-  time, each with ``node_id`` (the short host name, as in ``active_nodes``, with
-  ``_<pid>`` appended when ``NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE`` is set),
-  ``end_reason``, ``detected_timestamp``, and ``exit_details`` (the failed or stopped workers, with rank monitor timeouts and
-  sections). Launchers that only followed a peer's restart are omitted.
+* ``launcher_end_reports``: the reports of the 256 earliest launchers, sorted by
+  detection time, leaving out launchers that only followed a peer's restart. Each has
+  ``node_id`` (the short host name, as in ``active_nodes``, with ``_<pid>`` appended when
+  ``NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE`` is set), ``end_reason``, ``detected_timestamp``,
+  and ``exit_details`` (the failed or stopped workers, with rank monitor timeouts and
+  sections). In a cycle where some launchers completed before the end
+  was observed elsewhere, ``first_detected_nodes`` come after them in the list, and on
+  jobs with more than 256 launchers can be left out of it.
 
 The end reasons are ``CycleEndReasonWorkerCompleted``, ``CycleEndReasonWorkerFailed``,
 ``CycleEndReasonWorkerTerminatedDueToPeer``,

@@ -84,14 +84,13 @@ message NVRxCycleInfo {
 // How a cycle ended for the job. Each launcher reports how the cycle ended for it; the
 // CycleAnalyzer summarizes the per-launcher reports and generates the job-wide report.
 message JobCycleEndReport {
-  // CycleEndReasonWorkerCompleted when every launcher that reported completed; otherwise the
-  // end reason of the first launcher that observed the end (first_detected_nodes);
-  // otherwise CycleEndReasonUnspecified. From the end reports received only: launchers that
-  // sent none (lost, late, or failed before sending) are not counted. A launcher reports
-  // completion only after its workers exited successfully, which in a distributed job
-  // cannot happen if a peer failed during the cycle, so a missing report there more likely
-  // means a launcher that ended after completing, or a report lost in transport. The
-  // launchers' details are in launcher_end_reports.
+  // CycleEndReasonWorkerCompleted when every end report received is
+  // CycleEndReasonWorkerCompleted; otherwise the end reason of the first launcher that
+  // observed the end itself (first_detected_nodes): its workers failed, or were stopped by
+  // its rank monitor, attribution or the no-progress check; otherwise (e.g. only
+  // CycleEndReasonWorkerTerminatedDueToPeer reports) CycleEndReasonUnspecified. From every
+  // end report received, including those launcher_end_reports leaves out; launchers that
+  // sent none (lost, late, or failed before sending) are not counted.
   EndReason end_reason = 1;
 
   // When a launcher first detected the end of the cycle (its workers going from running to
@@ -103,15 +102,15 @@ message JobCycleEndReport {
 
   // Nodes whose launchers observed the end first (several when they tie), in SLURM node range
   // format like active_nodes (e.g. "node[001-002]"): short host names, each once. Empty when
-  // no launcher observed the end itself.
+  // no launcher observed the end itself. From every end report received: these launchers
+  // can be missing from launcher_end_reports (see there).
   string first_detected_nodes = 3;
 
-  // End reports of the launchers, sorted by detected_timestamp: the earliest, up to a limit
-  // (256 by default). Launchers that only followed a peer's restart
-  // (CycleEndReasonWorkerTerminatedDueToPeer) are omitted. The others are listed up to the
-  // limit: the first detecting launchers (first_detected_nodes) first, then those that
-  // detected the end later. When more launchers tie first than the limit, first_detected_nodes
-  // names them all and this list only as many as the limit.
+  // End reports of the launchers, except those that only followed a peer's restart
+  // (CycleEndReasonWorkerTerminatedDueToPeer), sorted by detected_timestamp: the earliest,
+  // up to a limit (256 by default). So when launchers completed before the end was observed
+  // elsewhere, the first detecting launchers (first_detected_nodes) come after them, and
+  // beyond the limit can be left out; end_reason and first_detected_nodes still name them.
   repeated NodeCycleEndReport launcher_end_reports = 4;
 }
 
