@@ -48,7 +48,8 @@ message NVRxCycleInfo {
   string cycle_start_time = 4;
 
   // Cycle end time, ISO 8601 UTC. Updated when the cycle ends; file is
-  // written again (atomically) to persist this.
+  // written again (atomically) to persist this. Empty if the store host's end was not
+  // received, except for the last cycle, which then gets the CycleAnalyzer's stop time.
   string cycle_end_time = 5;
 
   // Path to the cycle log file for this cycle

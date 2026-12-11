@@ -220,9 +220,10 @@ class CycleInfoWriter:
 
     def shutdown(self) -> None:
         """Signal the worker to exit and wait for it (drains queue).
-        If a cycle was started (write_cycle_start) but cycle end was never recorded
-        (update_cycle_end not called, e.g. launcher error path), enqueue an update
-        to set cycle_end_time to now so the cycle file is still complete.
+        If the last started cycle's end was not written (update_cycle_end not called, e.g.
+        the store host's end never reached the CycleAnalyzer), enqueue an update to set its
+        cycle_end_time to now: the CycleAnalyzer's stop time. Earlier cycles are left as
+        they are.
         """
         self._shutdown_requested = True
         if self._current_cycle is not None:
@@ -477,14 +478,17 @@ class CycleInfoReporter:
         """Write how `cycle_number` ended for the job, `end_report`, in one update of its file.
 
         Sets the end report only; cycle_end_time is written from the store host's end
-        (report_cycle_end). The caller only enqueues, and must not modify `end_report`
+        (report_cycle_end), or by the writer's shutdown when that end never arrives for
+        the last cycle (CycleInfoWriter.shutdown). The caller only enqueues, and must not modify `end_report`
         afterwards: it is written on the writer thread.
         """
         if self._shutdown or cycle_number not in self._started_cycles:
             return False
         job_id, attempt_index = self._resolve_file_namespace()
         if self._current_cycle is not None and self._current_cycle.cycle_number == cycle_number:
-            # Ended here, so the writer's shutdown does not stamp it again.
+            # Ended here, so this reporter's shutdown does not stamp it; the writer's
+            # shutdown still stamps it if the store host's end was not written
+            # (CycleInfoWriter.shutdown).
             self._current_cycle = None
         self._writer.update_cycle_later(
             job_id, attempt_index, cycle_number, lambda: {"end_report": end_report}
