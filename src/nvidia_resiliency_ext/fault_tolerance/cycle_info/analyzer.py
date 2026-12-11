@@ -36,7 +36,9 @@ class CycleAnalyzer:
     and file writes on the reporter's writer thread, so this loop only aggregates.
 
     The cycle's end time (cycle_end_time) is written when the store host's end arrives,
-    before or after its end reports. The end reports of cycle N are written once, at the
+    before or after its end reports. For the last cycle, if that end has not arrived when
+    the analyzer stops, the writer's shutdown writes the stop time instead; an earlier
+    cycle's missing end stays empty. The end reports of cycle N are written once, at the
     earliest of:
     - every active launcher of N has sent its end report;
     - `next_start_grace` after a later cycle's start arrived. Launchers report before
@@ -299,8 +301,9 @@ class CycleAnalyzer:
             # No end report received: nothing to write; the file keeps no end_report.
             logger.info("Cycle %s ended: no launcher reported%s", cycle, missing_text)
         else:
-            # One update: the job-wide end report. The cycle's end time comes only from
-            # the store host's update (report_cycle_info_update).
+            # One update: the job-wide end report. The cycle's end time comes from the
+            # store host's update (report_cycle_info_update), or, for the last cycle, from
+            # the writer's shutdown.
             written = self.cycle_info_reporter.report_cycle_end_report(cycle, end_report)
             summary = (
                 f"{pb.EndReason.Name(end_report.end_reason)}, first detected at "
