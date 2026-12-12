@@ -933,6 +933,11 @@ class AsyncCallsQueue(metaclass=ObjectTracker):
         self.sigterm_timeout = sigterm_timeout
         self.cpu_shm_mode = cpu_shm_mode
         self.persistent_caller: AsyncCaller = None
+        # The writer class and the drain registered with it, kept so that close() can
+        # unregister without an import: __del__ may run close() during interpreter
+        # shutdown, when imports are no longer possible.
+        self._shm_drain_writer_cls = None
+        self._shm_drain_callback: Optional[Callable[[], None]] = None
 
         if cpu_shm_mode:
             # Deferred import avoids circular dependency (filesystem_async imports core).
@@ -941,9 +946,20 @@ class AsyncCallsQueue(metaclass=ObjectTracker):
             # disk-read pass and the current checkpoint's D2H copy.
             from .filesystem_async import FileSystemWriterAsync
 
-            FileSystemWriterAsync.register_shm_drain_callback(
-                lambda: self.maybe_finalize_async_calls(blocking=True, no_dist=True)
-            )
+            # The drain holds the queue weakly. A strong reference stored on the queue would
+            # form a cycle, so a replaced, unclosed queue would only be freed by the next
+            # garbage collection, and its __del__ would not drain its pending writes before
+            # the new queue reuses the shm tensors.
+            queue_ref = weakref.ref(self)
+
+            def drain():
+                queue = queue_ref()
+                if queue is not None:
+                    queue.maybe_finalize_async_calls(blocking=True, no_dist=True)
+
+            self._shm_drain_callback = drain
+            FileSystemWriterAsync.register_shm_drain_callback(self._shm_drain_callback)
+            self._shm_drain_writer_cls = FileSystemWriterAsync
 
     def _get_async_caller(self):
         if not self.persistent:
@@ -1083,10 +1099,10 @@ class AsyncCallsQueue(metaclass=ObjectTracker):
             abort (bool, optional): Default to False. Needs to be manually set to true when
                 the checkpoint async process needs to be aborted.
         """
-        if self.cpu_shm_mode:
-            from .filesystem_async import FileSystemWriterAsync
-
-            FileSystemWriterAsync.register_shm_drain_callback(None)
+        if self._shm_drain_writer_cls is not None:
+            self._shm_drain_writer_cls.unregister_shm_drain_callback(self._shm_drain_callback)
+            self._shm_drain_writer_cls = None
+            self._shm_drain_callback = None
 
         # For a clean shut down scenario with valid async processes running,
         # finalize all pending async calls

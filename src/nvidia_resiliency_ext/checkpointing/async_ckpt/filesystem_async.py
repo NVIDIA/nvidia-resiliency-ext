@@ -573,6 +573,16 @@ class FileSystemWriterAsync(FileSystemWriter):
         """
         cls._shm_drain_callback = fn
 
+    @classmethod
+    def unregister_shm_drain_callback(cls, fn: Callable[[], None]) -> None:
+        """Clear the drain callback if ``fn`` is still the registered one.
+
+        A drain registered later (e.g. by a newer AsyncCallsQueue) is left in place, so
+        closing an older queue does not reopen the shm overwrite race for the newer one.
+        """
+        if cls._shm_drain_callback is fn:
+            cls._shm_drain_callback = None
+
     def get_save_function_and_args(self) -> Tuple[Optional[Callable], Optional[Callable], List]:
         """
         Get function that saves the data to storage along with its arguments.
