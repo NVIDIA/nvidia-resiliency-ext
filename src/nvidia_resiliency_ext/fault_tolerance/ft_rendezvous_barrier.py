@@ -79,6 +79,14 @@ from .cycle_info_writer import (
 from .data import WorkloadAction
 from .ipc_connector import IpcConnector
 from .launcher import FT_LAUNCHER_IPC_SOCKET, UnhealthyNodeException, get_node_health_check
+from .rdzv_utils import (
+    RoundMembership,
+    encode_round_membership,
+    rendezvous_store_prefix,
+    round_done_key,
+    round_membership_key,
+    shutdown_key,
+)
 from .segment_health_check import get_segment_health_check
 
 # Conditionally import failure injector (only active when NVRX_INJECT_GPU_FAILURE is set)
@@ -658,9 +666,9 @@ class _RendezvousBarrierState:
         self._cached_domain_id: Optional[str] = None
 
         # Key prefixes for the barrier
-        self.prefix = f"ft_rendezvous_barrier:{run_id}"
+        self.prefix = rendezvous_store_prefix(run_id)
         # Permanent shutdown reason: empty means open; non-empty means no further rounds.
-        self.shutdown_key = f"{self.prefix}:shutdown"
+        self.shutdown_key = shutdown_key(run_id)
         self._attribution_service: Optional[AttributionService] = None
         self._attribution_cycle_log_submitted: Optional[int] = None
         self._attribution_terminal_requested_cycle: Optional[int] = None
@@ -702,7 +710,7 @@ class _RendezvousBarrierState:
         Writing "1" only happens AFTER all rank keys are written by the store host,
         so any participant that sees "1" can immediately read its rank without racing.
         """
-        return f"{self.prefix}:round_done_{self._round}"
+        return round_done_key(self.run_id, self._round)
 
     @property
     def unhealthy_replacement_groups_key(self) -> str:
@@ -1125,7 +1133,7 @@ class _RendezvousBarrierState:
         was detected and a new round is ready for joining.  Healthy nodes in the monitor
         loop can poll this instead of a separate peer_restart_count key.
         """
-        next_key = f"{self.prefix}:round_done_{self._round + 1}"
+        next_key = round_done_key(self.run_id, self._round + 1)
         if not self.store.check([next_key]):
             return False
         # The current cycle ended (published by the store host only).
@@ -1149,7 +1157,7 @@ class _RendezvousBarrierState:
         """
         N = self._round
         while True:
-            key = f"{self.prefix}:round_done_{N}"
+            key = round_done_key(self.run_id, N)
             if not self.store.check([key]):
                 break  # Round N not opened yet
             val = int(self.store.get(key).decode('utf-8'))
@@ -1691,6 +1699,8 @@ class _RendezvousBarrierState:
             )
             closed_round = self._round
             self.store.set(self.round_done_key, "1".encode('utf-8'))
+            # Lets clients that do not join the rendezvous find each node's rank.
+            self._publish_round_membership(closed_round)
             # After the release, so it never holds the participants, and before the
             # attribution POST, so the start time is not delayed by it.
             self._publish_cycle_start_as_host(closed_round)
@@ -1698,6 +1708,34 @@ class _RendezvousBarrierState:
             # records the cycle before issuing the bounded attrsvc POST.
             self._submit_attribution_log_for_round(closed_round)
             return
+
+    def _publish_round_membership(self, round_id: int) -> None:
+        """Publish the active nodes and their group ranks the round was released with.
+
+        Unlike the cycle-info files, the lists are not compressed or sorted. Nodes are full
+        addresses in join order, and active_ranks[i] is the rank of active_nodes[i]. The
+        cycle info stores short host names as a SLURM node list (for example node[001-004]),
+        sorted, with each host once.
+
+        Best effort: called after the round is released, so the write never holds the
+        participants, and a failure is only logged. Clients read the value with
+        ``rdzv_utils.parse_round_membership``.
+        """
+        try:
+            membership = RoundMembership(
+                active_nodes=list(self._active_node_addrs or ()),
+                active_ranks=list(self._active_ranks or ()),
+            )
+            self.store.set(
+                round_membership_key(self.run_id, round_id),
+                encode_round_membership(membership),
+            )
+        except SignalException:
+            raise
+        except Exception as e:
+            log.warning(
+                "Failed to publish the membership of round %s: %s", round_id, e, exc_info=True
+            )
 
     def _publish_cycle_start_as_host(self, round_id: int) -> None:
         """Publish how the just-closed round starts its cycle, from this host's rank assignment.
@@ -2387,7 +2425,7 @@ class _RendezvousBarrierState:
         - If round_done_{N+1} does not exist: safe to open → set to "0"
         - If round_done_{N+1} already exists: another node already opened it → defer
         """
-        next_round_done_key = f"{self.prefix}:round_done_{self._round + 1}"
+        next_round_done_key = round_done_key(self.run_id, self._round + 1)
         if self.store.check([next_round_done_key]):
             log.debug(f"open_rendezvous() deferred - round_done_{self._round + 1} already exists.")
             self.publish_cycle_end_as_host()  # the current cycle ended (store host only)
