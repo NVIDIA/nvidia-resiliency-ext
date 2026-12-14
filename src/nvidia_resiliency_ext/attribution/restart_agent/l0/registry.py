@@ -119,7 +119,13 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
     SignatureRegistryRow(
         registry_id="gpu_hardware_fault",
         pattern=re.compile(
-            r"\bXid\b|ECC.*(?:uncorrectable|DBE)|GPU.*(?:off bus|fallen off)"
+            # Bounded like every other alternative below. Unbounded, these two
+            # read a hex id list as hardware: "ecc" and "dbe" are ordinary
+            # substrings of a UUID, so ECC.* spanned 8.7MB of a config dump to
+            # reach one and raised a root-cause hardware fault on a job that
+            # had none. \bDBE\b for the same reason - bare DBE is hex.
+            r"\bXid\b|ECC.{0,80}(?:uncorrectable|\bDBE\b)"
+            r"|GPU.{0,80}(?:off bus|fallen off)"
             r"|NVLink.{0,24}(?:link down|uncorrectable(?: error)?|CRC error|recovery failed)"
             r"|NVLink\s+fatal\s+(?:error|failure)"
             r"|PCIe.{0,24}(?:AER(?: fatal)?|link down|fatal error|uncorrectable(?: error)?)"
