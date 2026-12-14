@@ -66,7 +66,6 @@ from .registry import (
     diagnostic_uncertainty_kind,
     match_registry,
     parse_nccl_rdma_port_lifecycle_event,
-    projected_for_matching,
     root_fingerprint,
     signature_for,
 )
@@ -747,16 +746,16 @@ class L0ObservationAccumulator(Sequence[LogLine]):
         self._reduction_text_cache.clear()
         self._reduction_text_view = None
 
-    def _match_projection(self, text: str) -> str:
-        """``_projected_for_matching``, counting what it projects."""
+    def _match_projection(self, item: LogLine) -> str:
+        """``item.match_text``, counting what it bounds."""
 
-        projected = projected_for_matching(text)
-        if projected is not text:
+        projected = item.match_text
+        if projected is not item.text:
             self.projected_line_count += 1
         return projected
 
     def _observe(self, item: LogLine) -> None:
-        text = self._match_projection(item.text)
+        text = self._match_projection(item)
         lowered = text.lower()
         signal_text = _structured_log_signal_text(text)
         signal_lowered = lowered if signal_text is text else signal_text.lower()
@@ -1001,8 +1000,8 @@ def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:
         else tuple(
             item.line
             for item in lines
-            if _TERMINAL_RE.search(item.text)
-            and not retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.text))
+            if _TERMINAL_RE.search(item.match_text)
+            and not retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.match_text))
         )
     )
     episode_event_lines = _episode_event_lines(lines)
@@ -1527,7 +1526,7 @@ def _collect_path_access_facts(
         lines.path_candidate_lines if isinstance(lines, L0ObservationAccumulator) else lines
     )
     for item in source_lines:
-        permission_match = _PERMISSION_DENIED_PATH_RE.search(item.text)
+        permission_match = _PERMISSION_DENIED_PATH_RE.search(item.match_text)
         if permission_match is not None:
             failed_path = permission_match.group("path")
             add_fact(
@@ -1540,8 +1539,8 @@ def _collect_path_access_facts(
                 source="permission_denied_exception",
             )
 
-        if _MISSING_PATH_SIGNAL_RE.search(item.text):
-            for path_match in _QUOTED_ABSOLUTE_PATH_RE.finditer(item.text):
+        if _MISSING_PATH_SIGNAL_RE.search(item.match_text):
+            for path_match in _QUOTED_ABSOLUTE_PATH_RE.finditer(item.match_text):
                 add_fact(
                     item,
                     path=path_match.group("path"),
@@ -1550,7 +1549,7 @@ def _collect_path_access_facts(
                     source="missing_path_exception",
                 )
 
-        config_match = _CONFIG_PATH_RE.search(item.text)
+        config_match = _CONFIG_PATH_RE.search(item.match_text)
         if config_match is not None:
             role, access_intent = _configured_path_role(config_match.group("key"))
             if role is not None:
@@ -1562,7 +1561,7 @@ def _collect_path_access_facts(
                     source=f"config:{config_match.group('key').lower()}",
                 )
 
-        for inline_match in _INLINE_PATH_RE.finditer(item.text):
+        for inline_match in _INLINE_PATH_RE.finditer(item.match_text):
             role, access_intent = _configured_path_role(inline_match.group("key"))
             if role is None:
                 continue
@@ -1649,16 +1648,16 @@ def _collect_progress(
     for item in source_lines:
         training_progress_dialect_recognized = bool(
             training_progress_dialect_recognized
-            or _MEGATRON_ITERATION_RE.search(item.text)
-            or _TRAINING_ITERATIONS_TOTAL_RE.search(item.text)
-            or _TRAINING_START_RE.search(item.text)
-            or _RERUN_ITERATION_RESET_RE.search(item.text)
+            or _MEGATRON_ITERATION_RE.search(item.match_text)
+            or _TRAINING_ITERATIONS_TOTAL_RE.search(item.match_text)
+            or _TRAINING_START_RE.search(item.match_text)
+            or _RERUN_ITERATION_RESET_RE.search(item.match_text)
         )
         checkpoint_progress_dialect_recognized = bool(
             checkpoint_progress_dialect_recognized
-            or _checkpoint_progress_dialect_recognized(item.text)
+            or _checkpoint_progress_dialect_recognized(item.match_text)
         )
-        failure_iteration = _observed_failure_iteration(item.text)
+        failure_iteration = _observed_failure_iteration(item.match_text)
         if failure_iteration is not None:
             latest_observed_failure_iteration = failure_iteration
             latest_observed_failure_iteration_line = item.line
@@ -1710,7 +1709,7 @@ def _collect_progress(
                 )
             )
 
-        if _RECOVERY_RE.search(item.text):
+        if _RECOVERY_RE.search(item.match_text):
             recovery_lines.append(item.line)
             occurrence_seeds.append(
                 _progress_occurrence_seed(
@@ -1769,7 +1768,7 @@ def _line_may_change_progress(text: str, *, lowered: str | None = None) -> bool:
 
 
 def _iteration_progress_marker(item: LogLine, marker_number: int) -> ProgressMarker | None:
-    match = _MEGATRON_ITERATION_RE.search(item.text)
+    match = _MEGATRON_ITERATION_RE.search(item.match_text)
     if match is None:
         return None
     return ProgressMarker(
@@ -1780,9 +1779,9 @@ def _iteration_progress_marker(item: LogLine, marker_number: int) -> ProgressMar
         line=item.line,
         quote=item.text,
         timestamp=match.group("timestamp"),
-        rank=extract_rank(item.text),
-        node=extract_node(item.text),
-        gpu=extract_gpu(item.text),
+        rank=extract_rank(item.match_text),
+        node=extract_node(item.match_text),
+        gpu=extract_gpu(item.match_text),
         pattern_id="megatron_iteration_summary.v1",
         secondary_value={
             "total_iterations": int(match.group("total_iterations")),
@@ -1792,7 +1791,7 @@ def _iteration_progress_marker(item: LogLine, marker_number: int) -> ProgressMar
 
 
 def _checkpoint_progress_marker(item: LogLine, marker_number: int) -> ProgressMarker | None:
-    step = _checkpoint_step(item.text)
+    step = _checkpoint_step(item.match_text)
     if step is None:
         return None
     return ProgressMarker(
@@ -1802,9 +1801,9 @@ def _checkpoint_progress_marker(item: LogLine, marker_number: int) -> ProgressMa
         state="completed",
         line=item.line,
         quote=item.text,
-        rank=extract_rank(item.text),
-        node=extract_node(item.text),
-        gpu=extract_gpu(item.text),
+        rank=extract_rank(item.match_text),
+        node=extract_node(item.match_text),
+        gpu=extract_gpu(item.match_text),
         pattern_id="checkpoint_complete.v1",
     )
 
@@ -1813,7 +1812,7 @@ def _setup_progress_marker(
     item: LogLine,
     marker_number: int,
 ) -> tuple[ProgressMarker, tuple[str, int | str | None], str, str] | None:
-    detected = _setup_marker(item.text)
+    detected = _setup_marker(item.match_text)
     if detected is None:
         return None
     marker_type, value, state, pattern_id, normalized = detected
@@ -1824,9 +1823,9 @@ def _setup_progress_marker(
         state=state,
         line=item.line,
         quote=item.text,
-        rank=extract_rank(item.text),
-        node=extract_node(item.text),
-        gpu=extract_gpu(item.text),
+        rank=extract_rank(item.match_text),
+        node=extract_node(item.match_text),
+        gpu=extract_gpu(item.match_text),
         pattern_id=pattern_id,
     )
     return marker, (marker_type, value), pattern_id, normalized
@@ -1844,9 +1843,9 @@ def _progress_occurrence_seed(
         normalized_shape=normalized_shape,
         line=item.line,
         classification=classification,
-        rank=extract_rank(item.text),
-        node=extract_node(item.text),
-        gpu=extract_gpu(item.text),
+        rank=extract_rank(item.match_text),
+        node=extract_node(item.match_text),
+        gpu=extract_gpu(item.match_text),
     )
 
 
@@ -1948,13 +1947,13 @@ def _collect_registry_observations(
     for item in source_lines:
         if (
             not isinstance(lines, L0ObservationAccumulator)
-            and diagnostic_context_kind(item.text) is not None
+            and diagnostic_context_kind(item.match_text) is not None
         ):
             continue
         rows = (
             list(lines.registry_rows_by_line[item.line])
             if isinstance(lines, L0ObservationAccumulator)
-            else match_registry(item.text, diagnostic_checked=True)
+            else match_registry(item.match_text, diagnostic_checked=True)
         )
         if not rows:
             continue
@@ -1967,13 +1966,13 @@ def _collect_registry_observations(
         downstream_of_hardware_fault = bool(
             not teardown_exception
             and any(row.registry_id == _GENERIC_OBSERVED_REGISTRY_ID for row in rows)
-            and _TRANSPORT_WAKE_EXCEPTION_RE.search(item.text)
+            and _TRANSPORT_WAKE_EXCEPTION_RE.search(item.match_text)
             and _exception_shares_cycle_with_hardware_fault(lines, item.line)
         )
-        rank = extract_rank(item.text)
-        node = extract_node(item.text)
-        gpu = extract_gpu(item.text)
-        retry_lifecycle = classify_retry_lifecycle(item.text)
+        rank = extract_rank(item.match_text)
+        node = extract_node(item.match_text)
+        gpu = extract_gpu(item.match_text)
+        retry_lifecycle = classify_retry_lifecycle(item.match_text)
         outcome = _candidate_outcome(
             item.line,
             item.text,
@@ -2018,7 +2017,9 @@ def _collect_registry_observations(
 
 
 def _rdma_port_lifecycle_event(item: LogLine) -> _RdmaPortLifecycleEvent | None:
-    parsed: NcclRdmaPortLifecycleMatch | None = parse_nccl_rdma_port_lifecycle_event(item.text)
+    parsed: NcclRdmaPortLifecycleMatch | None = parse_nccl_rdma_port_lifecycle_event(
+        item.match_text
+    )
     if parsed is None:
         return None
     return _RdmaPortLifecycleEvent(
@@ -2029,8 +2030,8 @@ def _rdma_port_lifecycle_event(item: LogLine) -> _RdmaPortLifecycleEvent | None:
         port=parsed.port,
         event_code=parsed.event_code,
         source_dialect=parsed.source_dialect,
-        rank=extract_rank(item.text),
-        node=parsed.node or extract_node(item.text),
+        rank=extract_rank(item.match_text),
+        node=parsed.node or extract_node(item.match_text),
     )
 
 
@@ -2188,7 +2189,7 @@ def _diagnostic_seeds_for_line(
     # observation pass applies. Without it this one call path held 156s of a
     # 158s assembly, because ``diagnostic_context_kind`` re-matched the whole
     # 9.7MB line 84 times.
-    text = projected_for_matching(item.text)
+    text = item.match_text
     seeds: list[_OccurrenceSeed] = []
     if diagnostic_kind is None:
         diagnostic_kind = diagnostic_context_kind(text)
@@ -2267,10 +2268,10 @@ def _collect_high_signal_lines(lines: Iterable[LogLine]) -> tuple[int, ...]:
 
     result: list[int] = []
     for item in lines:
-        if diagnostic_context_kind(item.text) is not None:
+        if diagnostic_context_kind(item.match_text) is not None:
             continue
         signal_text = _structured_log_signal_text(item.text)
-        if _HIGH_SIGNAL_RE.search(signal_text) or _BARE_PROCESS_KILLED_RE.search(item.text):
+        if _HIGH_SIGNAL_RE.search(signal_text) or _BARE_PROCESS_KILLED_RE.search(item.match_text):
             result.append(item.line)
     return tuple(result)
 
@@ -2369,9 +2370,9 @@ def _diagnostic_seed(
         normalized_shape=normalized_shape,
         line=item.line,
         classification=classification,
-        rank=extract_rank(item.text),
-        node=extract_node(item.text),
-        gpu=extract_gpu(item.text),
+        rank=extract_rank(item.match_text),
+        node=extract_node(item.match_text),
+        gpu=extract_gpu(item.match_text),
     )
 
 
@@ -2439,7 +2440,7 @@ def _exception_shares_cycle_with_hardware_fault(lines: Sequence[LogLine], line_n
     if line_no < 1 or line_no > len(lines):
         return False
     for other in lines:
-        rows = match_registry(other.text)
+        rows = match_registry(other.match_text)
         if any(row.registry_id in _HARDWARE_FAULT_REGISTRY_IDS for row in rows):
             return True
     return False
@@ -2461,16 +2462,16 @@ def _exception_context_is_teardown(
     terminal: LogLine,
     prior_lines: Iterable[LogLine],
 ) -> bool:
-    if not _EXCEPTION_SUMMARY_RE.search(terminal.text):
+    if not _EXCEPTION_SUMMARY_RE.search(terminal.match_text):
         return False
-    preferred_rank = extract_rank(terminal.text)
+    preferred_rank = extract_rank(terminal.match_text)
     cleanup_frame_found = False
     for item in prior_lines:
-        item_rank = extract_rank(item.text)
+        item_rank = extract_rank(item.match_text)
         if preferred_rank is not None and item_rank not in {None, preferred_rank}:
             continue
-        cleanup_frame_found = cleanup_frame_found or bool(_CLEANUP_FRAME_RE.search(item.text))
-        if _TRACEBACK_RE.search(item.text):
+        cleanup_frame_found = cleanup_frame_found or bool(_CLEANUP_FRAME_RE.search(item.match_text))
+        if _TRACEBACK_RE.search(item.match_text):
             return cleanup_frame_found
     return False
 
@@ -3417,7 +3418,7 @@ def _episode_relation(
         ):
             return "teardown_follow_on"
     between = lines[previous_terminal:current_start]
-    if any(_EXCEPTION_CHAIN_RE.search(item.text) for item in between):
+    if any(_EXCEPTION_CHAIN_RE.search(item.match_text) for item in between):
         return "outer_wrapper"
     if (
         current_start - previous.start_line <= 10
@@ -3473,12 +3474,12 @@ def _timed_operation_event(item: LogLine) -> _TimedOperationEvent | None:
     return _TimedOperationEvent(
         line=item.line,
         text=item.text,
-        timestamp_seconds=_time_of_day_seconds(item.text),
+        timestamp_seconds=_time_of_day_seconds(item.match_text),
         timestamp_text=_time_of_day_text(item.text),
-        configured_timeout_seconds=_configured_timeout_seconds(item.text),
+        configured_timeout_seconds=_configured_timeout_seconds(item.match_text),
         sequence_number=fields["seqnum"],
         operation_type=fields["optype"].lstrip("_"),
-        rank=extract_rank(item.text),
+        rank=extract_rank(item.match_text),
     )
 
 
@@ -3788,8 +3789,8 @@ def _process_group_types_for_wave(
     upper_line = min(len(lines), max(event.line for event in events) + 500)
     group_types: set[str] = set()
     for item in lines[lower_line - 1 : upper_line]:
-        match = _PROCESS_GROUP_TYPE_RE.search(item.text)
-        timestamp = _time_of_day_seconds(item.text)
+        match = _PROCESS_GROUP_TYPE_RE.search(item.match_text)
+        timestamp = _time_of_day_seconds(item.match_text)
         if match is None or timestamp is None:
             continue
         if _nearest_time_of_day_distance(event_times, timestamp) > tolerance:
@@ -4203,7 +4204,7 @@ def _traceback_start_for_line(
     for item in reversed(lines[start_index:end_index]):
         if item.line < lower_bound:
             break
-        if _TRACEBACK_RE.search(item.text):
+        if _TRACEBACK_RE.search(item.match_text):
             return item.line
     return line_no
 
@@ -4215,16 +4216,16 @@ def _terminal_exception_line(lines: Sequence[LogLine], start_line: int) -> int |
 
     pending_retry_observed = False
     for item in lines[start_line - 1 : min(len(lines), start_line + UNRANKED_TRACEBACK_SCAN_LINES)]:
-        if retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.text)):
+        if retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.match_text)):
             pending_retry_observed = True
             continue
-        if _EXCEPTION_SUMMARY_RE.search(item.text):
+        if _EXCEPTION_SUMMARY_RE.search(item.match_text):
             return item.line
-        if _WATCHDOG_EXCEPTION_RE.search(item.text):
+        if _WATCHDOG_EXCEPTION_RE.search(item.match_text):
             return item.line
-        if _CUDA_RUNTIME_STATUS_RE.search(item.text):
+        if _CUDA_RUNTIME_STATUS_RE.search(item.match_text):
             return item.line
-        if item.line == start_line and _TERMINAL_OPERATION_TIMEOUT_RE.search(item.text):
+        if item.line == start_line and _TERMINAL_OPERATION_TIMEOUT_RE.search(item.match_text):
             return item.line
     return None if pending_retry_observed else start_line
 
@@ -4246,14 +4247,16 @@ def _ranked_traceback_terminal_line(
         traceback_starts: Iterable[LogLine] = lines.traceback_start_lines
         exception_summaries: Iterable[LogLine] = lines.exception_summary_lines
     else:
-        traceback_starts = (item for item in lines if _TRACEBACK_RE.search(item.text))
-        exception_summaries = (item for item in lines if _EXCEPTION_SUMMARY_RE.search(item.text))
+        traceback_starts = (item for item in lines if _TRACEBACK_RE.search(item.match_text))
+        exception_summaries = (
+            item for item in lines if _EXCEPTION_SUMMARY_RE.search(item.match_text)
+        )
 
     next_same_rank_start = next(
         (
             item.line
             for item in traceback_starts
-            if item.line > start_line and extract_rank(item.text) == rank
+            if item.line > start_line and extract_rank(item.match_text) == rank
         ),
         None,
     )
@@ -4262,9 +4265,9 @@ def _ranked_traceback_terminal_line(
             continue
         if next_same_rank_start is not None and item.line >= next_same_rank_start:
             break
-        if extract_rank(item.text) != rank:
+        if extract_rank(item.match_text) != rank:
             continue
-        if retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.text)):
+        if retry_lifecycle_blocks_primary(classify_retry_lifecycle(item.match_text)):
             continue
         return True, item.line
     return True, None
@@ -4334,11 +4337,13 @@ def _episode_event_lines(lines: Sequence[LogLine]) -> dict[str, tuple[int, ...]]
         "scheduler_cancel": [],
     }
     for item in lines:
-        if _TEARDOWN_RE.search(item.text):
+        if _TEARDOWN_RE.search(item.match_text):
             result["teardown"].append(item.line)
-        if _PROCESS_TERMINATION_RE.search(item.text) or _BARE_PROCESS_KILLED_RE.search(item.text):
+        if _PROCESS_TERMINATION_RE.search(item.match_text) or _BARE_PROCESS_KILLED_RE.search(
+            item.match_text
+        ):
             result["process_termination"].append(item.line)
-        if _SCHEDULER_CANCEL_RE.search(item.text):
+        if _SCHEDULER_CANCEL_RE.search(item.match_text):
             result["scheduler_cancel"].append(item.line)
     return {name: tuple(line_numbers) for name, line_numbers in result.items()}
 
@@ -4416,7 +4421,7 @@ def _build_post_fault_summaries(
             lines.exception_summary_lines if isinstance(lines, L0ObservationAccumulator) else lines
         )
         for item in source_lines:
-            if not _EXCEPTION_SUMMARY_RE.search(item.text):
+            if not _EXCEPTION_SUMMARY_RE.search(item.match_text):
                 continue
             pattern = normalized_pattern(item.text)
             if pattern in target_patterns:
@@ -5172,7 +5177,7 @@ def _build_checkpoint_save_comparisons(
         lines.checkpoint_save_lines if isinstance(lines, L0ObservationAccumulator) else lines
     )
     for item in source_lines:
-        match = _CHECKPOINT_SAVE_START_RE.search(item.text)
+        match = _CHECKPOINT_SAVE_START_RE.search(item.match_text)
         if match is None:
             continue
         artifact_path = _normalized_artifact_path(match.group("artifact_path"))
@@ -5287,7 +5292,7 @@ def _build_checkpoint_load_comparisons(
         lines.checkpoint_load_lines if isinstance(lines, L0ObservationAccumulator) else lines
     )
     for item in source_lines:
-        start = _CHECKPOINT_LOAD_START_RE.search(item.text)
+        start = _CHECKPOINT_LOAD_START_RE.search(item.match_text)
         if start is not None:
             starts.append(
                 (
@@ -5296,14 +5301,14 @@ def _build_checkpoint_load_comparisons(
                     int(start.group("iteration")),
                 )
             )
-        completion = _CHECKPOINT_LOAD_COMPLETE_RE.search(item.text)
+        completion = _CHECKPOINT_LOAD_COMPLETE_RE.search(item.match_text)
         if completion is not None:
             completions.append(
                 (
                     item.line,
                     _optional_artifact_path(completion.group("artifact_path")),
                     int(completion.group("iteration")),
-                    extract_rank(item.text),
+                    extract_rank(item.match_text),
                 )
             )
     if not starts:
@@ -5433,7 +5438,7 @@ def _build_dataloader_read_comparisons(
     )
     source_lines = lines.dataloader_lines if isinstance(lines, L0ObservationAccumulator) else lines
     for item in source_lines:
-        match = _DATALOADER_READ_EVENT_RE.search(item.text)
+        match = _DATALOADER_READ_EVENT_RE.search(item.match_text)
         if match is None:
             continue
         outcome_text = match.group("outcome").lower()
@@ -5448,9 +5453,9 @@ def _build_dataloader_read_comparisons(
             (
                 item.line,
                 outcome,
-                extract_rank(item.text),
-                _data_region_identity(item.text),
-                _integrity_marker(item.text),
+                extract_rank(item.match_text),
+                _data_region_identity(item.match_text),
+                _integrity_marker(item.match_text),
             )
         )
 

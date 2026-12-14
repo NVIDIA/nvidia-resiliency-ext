@@ -21,11 +21,12 @@ still found, and found at its own line number.
 import pytest
 
 from nvidia_resiliency_ext.attribution.restart_agent.l0.assembly import L0ObservationAccumulator
-from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+from nvidia_resiliency_ext.attribution.restart_agent.line_projection import (
     _MATCH_PROJECTION_HEAD,
     _MATCH_PROJECTION_TAIL,
     _MATCH_PROJECTION_THRESHOLD,
 )
+from nvidia_resiliency_ext.attribution.restart_agent.models import LogLine
 
 # Shaped like the real thing: a key, then thousands of quoted hex ids. The ids
 # matter - "ecc" and "dbe" are ordinary hex, and an unbounded pattern reading
@@ -94,7 +95,7 @@ def test_both_ends_survive_the_projection():
     """
 
     accumulator = L0ObservationAccumulator()
-    projected = accumulator._match_projection(CONFIG_DUMP)
+    projected = accumulator._match_projection(LogLine(1, CONFIG_DUMP))
 
     # Named positions, not the constants under test: asserting against
     # ``text[-_MATCH_PROJECTION_TAIL:]`` passes for any tail size, including
@@ -109,7 +110,7 @@ def test_the_two_ends_cannot_match_as_one_run_of_text():
     join and report a signature that was never in the log."""
 
     accumulator = L0ObservationAccumulator()
-    projected = accumulator._match_projection(CONFIG_DUMP)
+    projected = accumulator._match_projection(LogLine(1, CONFIG_DUMP))
 
     head_end = CONFIG_DUMP[_MATCH_PROJECTION_HEAD - 20 : _MATCH_PROJECTION_HEAD]
     tail_start = CONFIG_DUMP[-_MATCH_PROJECTION_TAIL:][:20]

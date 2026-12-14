@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from .immutable import freeze_json_value
+from .line_projection import projected_for_matching
 
 RESTART_AGENT_REQUEST_SCHEMA_VERSION = "restart_agent_request.v1"
 RESTART_AGENT_RESPONSE_SCHEMA_VERSION = "restart_agent_response.v1"
@@ -783,6 +784,28 @@ class PolicyContextConfig:
 class LogLine:
     line: int
     text: str
+
+    @property
+    def match_text(self) -> str:
+        """The text a pattern should be run against.
+
+        ``text`` is what the log holds and what a reader must be shown: a
+        citation, a context excerpt, a line number resolved back to its
+        content. ``match_text`` is what a pattern may read, which is the same
+        string for every line a log actually writes, and both ends of one that
+        carries a serialized config instead of a sentence.
+
+        The two are separate because bounding what is *shown* would change the
+        answer, while bounding what is *matched* did not move a single field of
+        the L0A selection summary on the log that forced this - and took one
+        stage of it from 628s to 0.067s.
+
+        Not cached: below the threshold this returns ``text`` itself at no
+        cost, and above it the slice is a few microseconds against a pattern
+        scan that would otherwise run over megabytes.
+        """
+
+        return projected_for_matching(self.text)
 
 
 @dataclass(frozen=True)

@@ -29,12 +29,13 @@ from nvidia_resiliency_ext.attribution.restart_agent.l0.projection import (
     _is_high_signal_line,
     _window_excerpt_lines,
 )
-from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+from nvidia_resiliency_ext.attribution.restart_agent.line_projection import (
     _MATCH_PROJECTION_HEAD,
     _MATCH_PROJECTION_MARKER,
     _MATCH_PROJECTION_TAIL,
     _MATCH_PROJECTION_THRESHOLD,
 )
+from nvidia_resiliency_ext.attribution.restart_agent.models import LogLine
 
 #: Shaped like the real thing, and far enough over the threshold that a
 #: shrunk fixture cannot pass these by accident.
@@ -46,12 +47,6 @@ ORDINARY = "[rank0] Watchdog caught collective operation timeout: WorkNCCL(OpTyp
 #: between them. Stated as a bound rather than an equality so the marker can
 #: change without rewriting the tests.
 MAX_CLASSIFIED = _MATCH_PROJECTION_HEAD + _MATCH_PROJECTION_TAIL + 256
-
-
-class _Line:
-    def __init__(self, line: int, text: str) -> None:
-        self.line = line
-        self.text = text
 
 
 @pytest.fixture
@@ -81,7 +76,7 @@ def test_the_fixture_is_actually_oversized():
 def test_excerpt_classifiers_never_read_the_line_whole(seen):
     """The regression: three classifiers per line, each on the full text."""
 
-    _window_excerpt_lines([_Line(1, CONFIG_DUMP)], required_lines=(1,))
+    _window_excerpt_lines([LogLine(1, CONFIG_DUMP)], required_lines=(1,))
 
     assert seen, "no classifier ran; the test is not exercising the path"
     assert max(seen) <= MAX_CLASSIFIED
@@ -92,7 +87,7 @@ def test_the_high_signal_check_never_reads_the_line_whole(seen):
     """This one runs over every line of every window, so it is reached far
     more often than the per-excerpt classifiers."""
 
-    _is_high_signal_line(_Line(1, CONFIG_DUMP))
+    _is_high_signal_line(LogLine(1, CONFIG_DUMP))
 
     assert seen, "no classifier ran; the test is not exercising the path"
     assert max(seen) <= MAX_CLASSIFIED
@@ -101,7 +96,7 @@ def test_the_high_signal_check_never_reads_the_line_whole(seen):
 def test_an_ordinary_line_still_reaches_a_classifier_intact(seen):
     """The bound must be invisible to every line a log actually writes."""
 
-    _is_high_signal_line(_Line(1, ORDINARY))
+    _is_high_signal_line(LogLine(1, ORDINARY))
 
     assert seen == [len(ORDINARY)]
 
@@ -110,7 +105,7 @@ def test_the_rendered_excerpt_is_unchanged_by_the_bound():
     """Only classification is bounded. What the model is shown, and what the
     excerpt reports about the line, must be exactly what they were."""
 
-    rows, _ = _window_excerpt_lines([_Line(1, CONFIG_DUMP)], required_lines=(1,))
+    rows, _ = _window_excerpt_lines([LogLine(1, CONFIG_DUMP)], required_lines=(1,))
 
     assert len(rows) == 1
     row = rows[0]
@@ -126,7 +121,7 @@ def test_the_rendered_excerpt_is_unchanged_by_the_bound():
 
 
 def test_an_ordinary_line_is_not_reported_as_truncated():
-    rows, _ = _window_excerpt_lines([_Line(1, ORDINARY)], required_lines=(1,))
+    rows, _ = _window_excerpt_lines([LogLine(1, ORDINARY)], required_lines=(1,))
 
     assert rows[0]["text"] == ORDINARY
     assert rows[0]["line_truncated"] is False
