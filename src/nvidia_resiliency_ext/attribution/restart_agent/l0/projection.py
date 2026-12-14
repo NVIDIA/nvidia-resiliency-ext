@@ -19,7 +19,7 @@ from .narrative import (
     decision_evidence_view_is_consistent,
     narrative_references_resolve,
 )
-from .registry import diagnostic_context_kind, diagnostic_uncertainty_kind
+from .registry import diagnostic_context_kind, diagnostic_uncertainty_kind, projected_for_matching
 
 PROMPT_PATTERN_MAX_CHARS = 240
 PROMPT_QUOTE_MAX_CHARS = 500
@@ -1236,13 +1236,17 @@ def _window_excerpt_lines(
         next_used = used_chars + len(text or "")
         if next_used > PROMPT_CONTEXT_EXCERPT_MAX_CHARS:
             return False
+        # The rendered text is already truncated; the three classifiers below
+        # were still reading the line whole. On a log whose config arrives as
+        # one 9.7MB line that cost 628s here, against 1.2s for all of L0A.
+        match_text = projected_for_matching(item.text)
         result_by_line[item.line] = {
             "line": item.line,
             "text": text,
             "line_truncated": len(item.text) > PROMPT_CONTEXT_LINE_MAX_CHARS,
-            "line_role": _prompt_line_role(item.text),
-            "diagnostic_kind": diagnostic_context_kind(item.text),
-            "diagnostic_uncertainty_kind": diagnostic_uncertainty_kind(item.text),
+            "line_role": _prompt_line_role(match_text),
+            "diagnostic_kind": diagnostic_context_kind(match_text),
+            "diagnostic_uncertainty_kind": diagnostic_uncertainty_kind(match_text),
         }
         used_chars = next_used
         return True
@@ -1310,9 +1314,12 @@ def _high_signal_lines(lines: list[Any], *, limit: int) -> list[Any]:
 
 
 def _is_high_signal_line(item: Any) -> bool:
-    if diagnostic_context_kind(item.text) is not None:
+    # Runs over every line of the window, so an unbounded read here is the
+    # same cost as the one in ``add`` and reached far more often.
+    text = projected_for_matching(item.text)
+    if diagnostic_context_kind(text) is not None:
         return False
-    return bool(PROMPT_CONTEXT_HIGH_SIGNAL_RE.search(item.text))
+    return bool(PROMPT_CONTEXT_HIGH_SIGNAL_RE.search(text))
 
 
 def _truncate_text(value: str | None, max_chars: int) -> str | None:

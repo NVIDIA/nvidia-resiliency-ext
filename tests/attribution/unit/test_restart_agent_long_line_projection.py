@@ -20,11 +20,11 @@ still found, and found at its own line number.
 
 import pytest
 
-from nvidia_resiliency_ext.attribution.restart_agent.l0.assembly import (
+from nvidia_resiliency_ext.attribution.restart_agent.l0.assembly import L0ObservationAccumulator
+from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
     _MATCH_PROJECTION_HEAD,
     _MATCH_PROJECTION_TAIL,
     _MATCH_PROJECTION_THRESHOLD,
-    L0ObservationAccumulator,
 )
 
 # Shaped like the real thing: a key, then thousands of quoted hex ids. The ids
