@@ -21,8 +21,11 @@ The job-controller sends it each cycle's start and end: the file is written when
 the cycle starts and rewritten with ``cycle_end_time`` when it ends. A record holds
 the job ID, attempt, cycle number, start and end times, the cycle's log file, the
 active and standby nodes, the active launchers' group ranks, and ``end_report``.
-``cycle_end_time`` stays empty when the control host is killed before the cycle
-ends. ``--standalone`` runs no cycle analyzer and writes no records.
+A cycle whose end the cycle analyzer did not receive from the job-controller (for
+example, the job-controller was killed) keeps an empty ``cycle_end_time``, except
+the last cycle: the cycle analyzer writes its own stop time there.
+``cycle_end_time`` stays empty when the whole control host is killed.
+``--standalone`` runs no cycle analyzer and writes no records.
 
 Cycle end reports
 ^^^^^^^^^^^^^^^^^
