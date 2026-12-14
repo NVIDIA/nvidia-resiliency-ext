@@ -131,15 +131,20 @@ ends. <code class="docutils literal notranslate"><span class="pre">--standalone<
 node, and the cycle analyzer writes the job-wide summary to the record’s
 <code class="docutils literal notranslate"><span class="pre">end_report</span></code>:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">end_reason</span></code>: <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerCompleted</span></code> when every launcher completed,
-otherwise the end reason of the first launcher that observed the end.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">end_reason</span></code>: <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerCompleted</span></code> when every launcher that reported
+completed, otherwise the end reason of the first launcher that observed the end (its
+workers failed or were stopped). It is concluded from every report received, including
+those <code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code> leaves out.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">first_detected_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code>: when, and on which
 nodes (Slurm range format), the end was first observed.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code>: the 256 earliest launchers’ reports, sorted by detection
-time, each with <code class="docutils literal notranslate"><span class="pre">node_id</span></code> (the short host name, as in <code class="docutils literal notranslate"><span class="pre">active_nodes</span></code>, with
-<code class="docutils literal notranslate"><span class="pre">_&lt;pid&gt;</span></code> appended when <code class="docutils literal notranslate"><span class="pre">NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE</span></code> is set),
-<code class="docutils literal notranslate"><span class="pre">end_reason</span></code>, <code class="docutils literal notranslate"><span class="pre">detected_timestamp</span></code>, and <code class="docutils literal notranslate"><span class="pre">exit_details</span></code> (the failed or stopped workers, with rank monitor timeouts and
-sections). Launchers that only followed a peer’s restart are omitted.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code>: the reports of the 256 earliest launchers, sorted by
+detection time, leaving out launchers that only followed a peer’s restart. Each has
+<code class="docutils literal notranslate"><span class="pre">node_id</span></code> (the short host name, as in <code class="docutils literal notranslate"><span class="pre">active_nodes</span></code>, with <code class="docutils literal notranslate"><span class="pre">_&lt;pid&gt;</span></code> appended when
+<code class="docutils literal notranslate"><span class="pre">NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE</span></code> is set), <code class="docutils literal notranslate"><span class="pre">end_reason</span></code>, <code class="docutils literal notranslate"><span class="pre">detected_timestamp</span></code>,
+and <code class="docutils literal notranslate"><span class="pre">exit_details</span></code> (the failed or stopped workers, with rank monitor timeouts and
+sections). In a cycle where some launchers completed before the end
+was observed elsewhere, <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code> come after them in the list, and on
+jobs with more than 256 launchers can be left out of it.</p></li>
 </ul>
 <p>The end reasons are <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerCompleted</span></code>, <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerFailed</span></code>,
 <code class="docutils literal notranslate"><span class="pre">CycleEndReasonWorkerTerminatedDueToPeer</span></code>,
