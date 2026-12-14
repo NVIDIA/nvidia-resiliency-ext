@@ -307,6 +307,55 @@ _WRITE_PATH_KEYS = {
     "tensorboard_dir",
 }
 _CACHE_PATH_KEYS = {"cache_dir", "hf_home", "path_to_cache"}
+#: Past this length a line is matched on its ends rather than whole. See
+#: ``L0ObservationAccumulator._match_projection``. The threshold is far above
+#: any line a log writes a sentence at a time: two production corpora put the
+#: 99.9th percentile at 1.3KB, and a 148,670-line Megatron log has a longest
+#: line of 1,950 bytes, so nothing either of them emits is projected.
+_MATCH_PROJECTION_THRESHOLD = 8192
+_MATCH_PROJECTION_HEAD = 4096
+_MATCH_PROJECTION_TAIL = 4096
+#: Stands between the two ends so a projected line cannot read as contiguous,
+#: and so a match cannot be formed across the join.
+_MATCH_PROJECTION_MARKER = " ... [line projected for matching] ... "
+
+
+def _projected_for_matching(text: str) -> str:
+    """The part of a line the patterns are run against.
+
+    Every line is normally matched whole, because a log line is short. A
+    framework that serializes a config dict, a rank list or a tensor repr onto
+    one line breaks that assumption: one production log carries a single
+    9.7MB line holding 65% of the file.
+
+    Matching it whole is quadratic in practice rather than merely large. The
+    cheap ``_contains_any`` guards that reject most patterns on a normal line
+    all *pass* on a line that long, because it contains nearly every trigger
+    term by coincidence, so the full battery of 92 patterns runs against
+    megabytes. Measured end to end, one such line took evidence assembly from
+    under a second to 331s, which overran the analysis deadline and left the
+    model stage no budget at all.
+
+    So a line past the threshold is matched on its head and its tail instead
+    of its middle. Both ends are kept because they carry different things: the
+    head has the prefix that says what the line is, and the tail has anything
+    appended at the end of a long record. On the production log this is exact
+    - every field of the L0A selection summary is identical to matching the
+    line whole, including the high-signal count that head-only truncation
+    moves.
+
+    This bounds what is *matched*, never what is stored: the line keeps its
+    full text, so line identity, context windows and citations are unaffected.
+
+    Returns ``text`` itself when nothing is projected, so a caller can tell
+    the two apart by identity.
+    """
+
+    if len(text) <= _MATCH_PROJECTION_THRESHOLD:
+        return text
+    return text[:_MATCH_PROJECTION_HEAD] + _MATCH_PROJECTION_MARKER + text[-_MATCH_PROJECTION_TAIL:]
+
+
 CONTEXT_WINDOW_BEFORE_LINES = 40
 CONTEXT_WINDOW_AFTER_LINES = 140
 MAX_CONTEXT_WINDOW_SEEDS = 8
@@ -602,6 +651,9 @@ class L0ObservationAccumulator(Sequence[LogLine]):
     ) -> None:
         self._line_store = line_store or InMemoryLineStore()
         self._observed_count = 0
+        #: How many lines were matched on their ends rather than whole. Zero
+        #: for every log that writes one event per line.
+        self.projected_line_count = 0
         self.path_candidate_lines: list[LogLine] = []
         self.progress_candidate_lines: list[LogLine] = []
         self.rdma_port_lifecycle_events: list[_RdmaPortLifecycleEvent] = []
@@ -743,8 +795,16 @@ class L0ObservationAccumulator(Sequence[LogLine]):
         self._reduction_text_cache.clear()
         self._reduction_text_view = None
 
+    def _match_projection(self, text: str) -> str:
+        """``_projected_for_matching``, counting what it projects."""
+
+        projected = _projected_for_matching(text)
+        if projected is not text:
+            self.projected_line_count += 1
+        return projected
+
     def _observe(self, item: LogLine) -> None:
-        text = item.text
+        text = self._match_projection(item.text)
         lowered = text.lower()
         signal_text = _structured_log_signal_text(text)
         signal_lowered = lowered if signal_text is text else signal_text.lower()
@@ -2172,7 +2232,11 @@ def _diagnostic_seeds_for_line(
     *,
     diagnostic_kind: str | None = None,
 ) -> tuple[_OccurrenceSeed, ...]:
-    text = item.text
+    # The reduction reaches a line again here, so it needs the same bound the
+    # observation pass applies. Without it this one call path held 156s of a
+    # 158s assembly, because ``diagnostic_context_kind`` re-matched the whole
+    # 9.7MB line 84 times.
+    text = _projected_for_matching(item.text)
     seeds: list[_OccurrenceSeed] = []
     if diagnostic_kind is None:
         diagnostic_kind = diagnostic_context_kind(text)
