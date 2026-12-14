@@ -458,9 +458,32 @@ def test_cycle_info_reporter_reports_the_job_end_report(tmp_dir):
     assert (job_id, attempt_index, cycle_number) == ("job1", 0, 3)
     payload = build_update()
     assert payload == {"end_report": end_report}  # the store host's end is not in it
-    # Its end reports are written, so shutdown does not stamp the cycle.
+    # Its end reports are written, so the reporter's shutdown does not stamp the cycle; the
+    # writer's shutdown still does (CycleInfoWriter.shutdown, mocked here).
     reporter.shutdown()
     writer.update_cycle_end.assert_not_called()
+
+
+def test_cycle_info_reporter_shutdown_stamps_only_the_last_cycle_without_an_end(tmp_dir):
+    """With a real writer, as the CycleAnalyzer runs it: a cycle whose store-host end never
+    arrived keeps an empty end time, except the last, which shutdown stamps (operations.rst)."""
+    reporter = CycleInfoReporter(
+        tmp_dir, cycle_info_job_id="job1", attempt_index=0, end_previous_on_start=False
+    )
+    reporter.report_cycle_start(_store_host_info(3))
+    reporter.report_cycle_start(_store_host_info(4))  # 3's end never arrives
+    assert reporter.report_cycle_end_report(4, _job_end_report("node001", 10_250))
+
+    reporter.shutdown()  # 4's end never arrives either
+
+    def read(cycle):
+        with open(os.path.join(tmp_dir, f"cycle_info.job1.0.{cycle}")) as fh:
+            return json.load(fh)
+
+    assert read(3)["cycle_end_time"] == ""
+    last = read(4)
+    assert last["cycle_end_time"]  # the shutdown's stop time
+    assert last["end_report"]["first_detected_nodes"] == "node001"  # its end report is kept
 
 
 def test_cycle_info_reporter_ignores_the_end_report_of_an_unstarted_cycle(tmp_dir):
