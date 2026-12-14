@@ -123,8 +123,11 @@ The job-controller sends it each cycle’s start and end: the file is written wh
 the cycle starts and rewritten with <code class="docutils literal notranslate"><span class="pre">cycle_end_time</span></code> when it ends. A record holds
 the job ID, attempt, cycle number, start and end times, the cycle’s log file, the
 active and standby nodes, the active launchers’ group ranks, and <code class="docutils literal notranslate"><span class="pre">end_report</span></code>.
-<code class="docutils literal notranslate"><span class="pre">cycle_end_time</span></code> stays empty when the control host is killed before the cycle
-ends. <code class="docutils literal notranslate"><span class="pre">--standalone</span></code> runs no cycle analyzer and writes no records.</p>
+A cycle whose end the cycle analyzer did not receive from the job-controller (for
+example, the job-controller was killed) keeps an empty <code class="docutils literal notranslate"><span class="pre">cycle_end_time</span></code>, except
+the last cycle: the cycle analyzer writes its own stop time there.
+<code class="docutils literal notranslate"><span class="pre">cycle_end_time</span></code> stays empty when the whole control host is killed.
+<code class="docutils literal notranslate"><span class="pre">--standalone</span></code> runs no cycle analyzer and writes no records.</p>
 <section id="cycle-end-reports">
 <h3>Cycle end reports<a class="headerlink" href="#cycle-end-reports" title="Link to this heading"></a></h3>
 <p>With <code class="docutils literal notranslate"><span class="pre">--ft-cycle-info-dir</span></code>, each launcher also reports how the cycle ended on its
