@@ -242,28 +242,25 @@ def _sibling_evidence_event(bundle: L0Bundle) -> dict[str, Any] | None:
     cases are the ones that mislead.
     """
 
-    appended = bundle.sibling_evidence
-    if not appended:
+    found = bundle.sibling_evidence
+    if not found:
         return None
-    lines = [int(item["line"]) for item in appended if item.get("line") is not None]
+    sources = sorted({str(item.get("source")) for item in found if item.get("source")})
+    named = ", ".join(sources) if sources else "files beside this log"
     return _event(
-        "sibling_evidence_appended",
-        min(lines) if lines else None,
+        "sibling_evidence_read",
+        # No line: these are not positions in this log, and saying otherwise
+        # is what carrying them inside it used to imply.
+        None,
         (
-            f"{len(appended)} line(s) read from files written beside this log - the"
-            " scheduler's or the launcher's own output - are appended at the end of"
-            " the source view, in evidence_bundle.sibling_evidence. They are not in"
-            " this log's chronology: order them by their own timestamps. They are"
-            " present because a process the kernel or the scheduler killed writes"
-            " nothing, so what this log does end with is the teardown that followed."
+            f"{len(found)} line(s) read from {named} - written beside this log by the"
+            " scheduler or the launcher - are in evidence_bundle.sibling_evidence."
+            " Each carries the file and line number it has in that file, not a"
+            " position in this log. They are present because a process the kernel"
+            " or the scheduler killed writes nothing, so what this log does end with"
+            " is the teardown that followed."
         ),
-        line_references=lines,
-        # No object reference: the narrative reference checker resolves line
-        # numbers and named objects, and a collection name is neither, so
-        # emitting one marked every view carrying sibling evidence as having
-        # failed its integrity check.
-        occurrence_count=len(appended),
-        line_samples=lines,
+        occurrence_count=len(found),
     )
 
 

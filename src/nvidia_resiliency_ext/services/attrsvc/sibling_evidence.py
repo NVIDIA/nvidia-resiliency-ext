@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Add evidence from files beside the log to the log's own source view.
+"""Read the files written beside a log, each as its own stream.
 
 Some runs end for a reason that is never written to the log being analyzed.
 The scheduler records an OOM kill in its own output; the launcher records a
@@ -14,10 +14,23 @@ there, skipping the pipeline. That builds a second decision path beside the
 one that already exists, and the second one has no taxonomy, no grounding, no
 attempt history and no retry budget.
 
-So this does the opposite. A probe returns *lines*, not a verdict. They are
-appended to the source view and read by L0 exactly like the log's own, and the
-answer comes out of L0-L4 the way every other answer does. A category that
+So this does the opposite. A probe returns *lines*, not a verdict, and the
+registry says what they mean exactly as it does for the log's own lines. The
+answer comes out of L0-L4 the way every other answer does: a category that
 already describes the case fires, and the retry policy applies as written.
+
+What a probe returns stays its own file's. Each line keeps the number it has
+in the file it came from, so a citation can be looked up, and nothing is given
+a position in a log it is not in. Two things still have to cross between the
+streams, and they are the two this module resolves:
+
+- *which cycle* a record belongs to, since a sibling file covers a whole job
+  while the log covers one attempt; and
+- *when* it happened relative to the log's own lines, because deciding whether
+  the scheduler's kill preceded the application's teardown is a question about
+  time, and the two files share a clock even though they share no numbering.
+
+The second is an ordering only. It is never shown and never cited.
 """
 
 from __future__ import annotations
@@ -27,15 +40,15 @@ import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Sequence
 
 from nvidia_resiliency_ext.attribution.path_utils import path_is_under_allowed_root
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
-    AppendedLineStore,
     LogSnapshot,
     LogSource,
 )
+from nvidia_resiliency_ext.attribution.restart_agent.l0.sibling_stream import SourceLine
 
 logger = logging.getLogger(__name__)
 
@@ -408,8 +421,17 @@ def _refine(line_store: Any, when: float, low: int, high: int) -> int:
     return best
 
 
-def insertion_point(line_store: Any, when: float) -> int | None:
-    """The 1-based line the appended block belongs before, or ``None``.
+def order_position(line_store: Any, when: float) -> int | None:
+    """Where in the log's own ordering a moment from another file falls.
+
+    Not a place to put anything. Nothing is inserted into the log any more,
+    and this line number is never shown: a citation names the file the line
+    is really in. This answers only the question that ordering asks - did the
+    scheduler record its kill before or after the lines the application was
+    still writing - which is a question about time, and the two files only
+    share a clock, not a numbering.
+
+    The 1-based line the moment falls before, or ``None``.
 
     Anchors are sampled across the file, then the bracket they identify is
     searched line by line. Timestamps are not perfectly monotonic - thousands
@@ -459,13 +481,6 @@ class SiblingLine:
     origin_line: int | None
     text: str
 
-    def rendered(self) -> str:
-        # The origin travels in the text because the line number this gets in
-        # the source view is a position in that view and exists in no file.
-        if self.origin_line is None:
-            return f"[{self.origin}/] {self.text}"
-        return f"[{self.origin}:{self.origin_line}] {self.text}"
-
 
 @dataclass(frozen=True)
 class SiblingEvidence:
@@ -478,14 +493,6 @@ class SiblingEvidence:
     #: where 20 were.
     omitted: int = 0
 
-    def rendered(self) -> tuple[str, ...]:
-        if not self.lines:
-            return ()
-        out = [self.heading, *(line.rendered() for line in self.lines)]
-        if self.omitted:
-            out.append(f"... and {self.omitted} further matching lines not shown")
-        return tuple(out)
-
 
 #: A probe is handed the log being analyzed and returns what it found beside
 #: it, or ``None``. Not finding anything must cost nothing, so a probe that
@@ -493,10 +500,16 @@ class SiblingEvidence:
 Probe = Callable[[str], "SiblingEvidence | None"]
 
 
-def collect(log_path: str, probes: Sequence[Probe]) -> tuple[str, ...]:
-    """Run every probe and return the lines to append, in probe order."""
+def collect(log_path: str, probes: Sequence[Probe]) -> tuple[SourceLine, ...]:
+    """Run every probe and return what it found, in probe order.
 
-    collected: list[str] = []
+    Each line keeps the file and line number it really has. Nothing here
+    renders a line into the log's own text or gives it a position in it: a
+    probe reports what another file says, and what that means is decided
+    later, by the registry, from the line itself.
+    """
+
+    collected: list[SourceLine] = []
     for probe in probes:
         try:
             found = probe(log_path)
@@ -505,8 +518,28 @@ def collect(log_path: str, probes: Sequence[Probe]) -> tuple[str, ...]:
             # a broken one must leave the ordinary path exactly as it was.
             logger.warning("sibling evidence probe failed for %s", log_path, exc_info=True)
             continue
-        if found is not None:
-            collected.extend(found.rendered())
+        if found is None:
+            continue
+        for line in found.lines:
+            collected.append(
+                SourceLine(
+                    source=line.origin,
+                    source_line=line.origin_line,
+                    text=line.text,
+                )
+            )
+        if found.omitted:
+            # Reported rather than dropped silently: a run where 30 nodes were
+            # OOM-killed should not read as a run where 20 were. It is a
+            # statement about the file rather than a line in it, which is what
+            # a source_line of None means.
+            collected.append(
+                SourceLine(
+                    source=found.lines[-1].origin if found.lines else "",
+                    source_line=None,
+                    text=f"... and {found.omitted} further matching lines not shown",
+                )
+            )
     return tuple(collected)
 
 
@@ -526,38 +559,56 @@ class SiblingEvidenceSource:
 
     def snapshot(self) -> LogSnapshot:
         base = self._base.snapshot()
-        appended = collect(self.path, self._probes)
-        if not appended:
+        found = collect(self.path, self._probes)
+        if not found:
             return base
 
-        # Where the block belongs in time, not merely where it is convenient
-        # to put it. Appending at the end reads as "and then this happened",
-        # and on a measured cycle the application log went on writing for
-        # another 109 to 429 seconds after the scheduler recorded the kill -
-        # so the end of the buffer is the one place these lines certainly do
-        # not belong. The earliest stamp in the block is the moment it
-        # describes; everything after it in the block is the same event seen
-        # by another rank.
-        moments = [m for m in (local_timestamp(line) for line in appended) if m is not None]
-        insert_at = insertion_point(base.line_store, min(moments)) if moments else None
-        if insert_at is not None:
-            logger.info(
-                "placing %d corroborating lines at line %d of %s, by their own clock",
-                len(appended),
-                insert_at,
-                self.path,
-            )
-        else:
-            logger.info("appended %d corroborating lines to %s", len(appended), self.path)
+        # Where each record falls in the log's ordering. Resolved here
+        # because this is where the log's own lines are, and kept off the
+        # record itself: what is cited stays the file it came from.
+        #
+        # Ordered by the stamp a line carries, never by an absolute instant.
+        # order_position compares against anchors read by local_timestamp,
+        # whose moments are deliberately year-less - a within-cycle ordering
+        # clock. An epoch compares two different scales, and every record then
+        # orders past the end of the file.
+        #
+        # A file's records are ordered together, by the earliest moment any of
+        # them carries. One kill is reported twice - slurmstepd counts the
+        # oom_kill events, srun names the task - and only the first is
+        # stamped. Ordering each line alone leaves the srun line, which names
+        # the node and is the root candidate, with no position at all.
+        earliest: dict[str, float] = {}
+        for line in found:
+            moment = local_timestamp(line.text)
+            if moment is None:
+                continue
+            known = earliest.get(line.source)
+            if known is None or moment < known:
+                earliest[line.source] = moment
+        places = {
+            source: order_position(base.line_store, moment) for source, moment in earliest.items()
+        }
+        ordered = tuple(replace(line, order_line=places.get(line.source)) for line in found)
+        placed = sum(1 for line in ordered if line.order_line is not None)
+        logger.info(
+            "read %d corroborating lines from %d file(s) beside %s, %d placed in its ordering",
+            len(ordered),
+            len({line.source for line in ordered}),
+            self.path,
+            placed,
+        )
+        # Carried beside the source, not mixed into it. The log's own lines
+        # keep their own numbers and nothing acquires a number that exists in
+        # no file, so there is also nothing to place in the log's timeline.
         return LogSnapshot.from_line_store(
             path=base.path,
-            line_store=AppendedLineStore(base.line_store, appended, insert_at=insert_at),
-            # The byte size stays the source's own. It describes the file, and
-            # the appended lines are not in it.
+            line_store=base.line_store,
             byte_size=base.byte_size,
             source_boundary=base.source_boundary,
             encoding=base.encoding,
             read_mode=base.read_mode,
+            sibling_lines=ordered,
         )
 
 

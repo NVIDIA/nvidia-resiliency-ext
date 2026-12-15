@@ -744,6 +744,20 @@ class FailureEvidence:
     fault_outcome: str | None
     causal_role: str = CausalRole.UNKNOWN.value
     line: int | None = None
+    #: Which file this was read from, when it was not the log under analysis.
+    #: ``None`` means the log itself, so every existing reading is unchanged.
+    #: Relative to the experiment directory rather than absolute, so it
+    #: survives a mount spelled differently on the host that reads an alert.
+    source: str | None = None
+    #: The line number inside ``source``. A real position in a real file, as
+    #: opposed to ``line``, which indexes the log under analysis.
+    source_line: int | None = None
+    #: Where this evidence falls in the log's ordering, for evidence that is
+    #: not in the log. Never displayed and never cited: it exists so that a
+    #: record from another file can be compared with the log's own lines in
+    #: the order things happened, which is the one question a separate file
+    #: cannot answer for itself.
+    order_line: int | None = None
     quote: str | None = None
     rank: str | None = None
     phase: str | None = None

@@ -135,14 +135,27 @@ def _bundle(value: Mapping[str, Any]) -> L0Bundle:
 
 
 def _sibling_evidence_line(value: Any) -> dict[str, Any]:
-    """One appended line, restored from a written bundle.
+    """One line read from beside the log, restored from a written bundle.
 
     Written by the encoder and silently dropped by the reader until now, so a
     replayed bundle analysed without the lines the probe had fetched.
+
+    ``source_line`` stays optional: a statement about a file rather than a
+    line in it, such as how many further matches were not shown, has no line
+    number to restore.
     """
 
     payload = _mapping(value, "sibling_evidence")
-    return {"line": int(payload["line"]), "text": str(payload["text"])}
+    restored: dict[str, Any] = {
+        "source": str(payload["source"]),
+        "text": str(payload["text"]),
+    }
+    source_line = payload.get("source_line")
+    restored["source_line"] = None if source_line is None else int(source_line)
+    for key in ("registry_id", "role"):
+        if payload.get(key) is not None:
+            restored[key] = str(payload[key])
+    return restored
 
 
 def _failure(value: Any) -> FailureEvidence:

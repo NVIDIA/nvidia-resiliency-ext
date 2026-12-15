@@ -14,13 +14,14 @@ import time
 import pytest
 
 from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source import (
-    AppendedLineStore,
-    InMemoryLineStore,
     LocalLogSource,
     LogSnapshot,
 )
 from nvidia_resiliency_ext.attribution.restart_agent.l0 import build_l0_bundle
-from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
+from nvidia_resiliency_ext.attribution.restart_agent.l0.sibling_stream import (
+    SourceLine,
+    classify_sibling_lines,
+)
 from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
 from nvidia_resiliency_ext.services.attrsvc import host_oom
 from nvidia_resiliency_ext.services.attrsvc import slurm_out as slurm_out_reader
@@ -28,6 +29,7 @@ from nvidia_resiliency_ext.services.attrsvc.sibling_evidence import (
     SiblingEvidence,
     SiblingEvidenceSource,
     SiblingLine,
+    collect,
     sibling_evidence_log_source_factory,
 )
 
@@ -200,39 +202,6 @@ def _batch_output(
 # --- the line store -------------------------------------------------------
 
 
-def test_appended_lines_continue_the_source_numbering():
-    store = AppendedLineStore(InMemoryLineStore(["first", "second"]), ["extra"])
-
-    assert store.line_count == 3
-    assert store.base_line_count == 2
-    assert store.appended_line_count == 1
-    assert store.line(2) == "second"
-    assert store.line(3) == "extra"
-    assert store.line(4) is None
-    assert [item.text for item in store.log_lines()] == ["first", "second", "extra"]
-
-
-def test_appended_lines_are_readable_through_a_window_that_spans_the_join():
-    store = AppendedLineStore(InMemoryLineStore(["a", "b", "c"]), ["d", "e"])
-
-    spanning = [(item.line, item.text) for item in store.log_lines(start_line=3, end_line=4)]
-    assert spanning == [(3, "c"), (4, "d")]
-    appended_only = [item.text for item in store.log_lines(start_line=4)]
-    assert appended_only == ["d", "e"]
-    base_only = [item.text for item in store.log_lines(end_line=2)]
-    assert base_only == ["a", "b"]
-
-
-def test_an_empty_append_leaves_the_source_unchanged():
-    store = AppendedLineStore(InMemoryLineStore(["only"]), [])
-
-    assert store.line_count == 1
-    assert [item.text for item in store.log_lines()] == ["only"]
-
-
-# --- attributing a record to a cycle --------------------------------------
-
-
 def test_the_record_lands_on_the_cycle_whose_log_it_borders(experiment):
     _, logs, slurm_out = experiment
     # Three cycles ten minutes apart; the OOM belongs to the middle one.
@@ -338,7 +307,7 @@ def test_a_named_pipe_among_the_launchers_records_is_skipped(experiment):
 
 
 def test_many_killed_tasks_are_capped_and_the_remainder_reported(experiment):
-    _, logs, slurm_out = experiment
+    base, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
     for task in range(40):
         _batch_output(slurm_out, task, oom=True, at=BASE + CYCLE - 100)
@@ -347,26 +316,50 @@ def test_many_killed_tasks_are_capped_and_the_remainder_reported(experiment):
     assert found is not None
     assert len(found.lines) == host_oom._MAX_LINES
     assert found.omitted == 40 * 2 - host_oom._MAX_LINES
-    assert "40 further matching lines not shown" in found.rendered()[-1]
+
+    # The count has to survive the seam, or a run where 40 tasks were killed
+    # reads as a run where _MAX_LINES were. It is a statement about the file
+    # rather than a line in it, so it carries no source line.
+    carried = collect(cycle, (lambda path: host_oom.probe(path, allowed_root=str(base)),))
+    remainder = [line for line in carried if line.source_line is None]
+    assert len(remainder) == 1
+    assert f"{found.omitted} further matching lines not shown" in remainder[0].text
 
 
 # --- what L0 then sees ----------------------------------------------------
 
 
-def test_the_registry_matches_both_appended_markers():
-    rows = {row.registry_id: row for row in MVP_SIGNATURES}
-    rendered_kill = SiblingLine("slurm_out/x.out", 34, OOM_KILL_LINE.strip()).rendered()
-    rendered_srun = SiblingLine("slurm_out/x.out", 35, SRUN_OOM_LINE).rendered()
+def test_the_registry_classifies_both_markers_without_seeing_the_log():
+    """The registry stays authoritative. A probe decides what to read; what
+    the line means is decided here, exactly as it is for the log's own lines,
+    and without the line having to be inside the log to be read at all."""
 
-    assert rows["linux_oom_kill_confirmation"].pattern.search(rendered_kill)
-    assert rows["host_oom_task_killed"].pattern.search(rendered_srun)
-    # The teardown the log does end with must not match either of them.
-    assert not rows["host_oom_task_killed"].pattern.search(
-        "TypeError: 'NoneType' object is not callable"
+    evidence = classify_sibling_lines(
+        (
+            SourceLine("slurm_out/x.out", 34, OOM_KILL_LINE.strip()),
+            SourceLine("slurm_out/x.out", 35, SRUN_OOM_LINE),
+            SourceLine("slurm_out/x.out", 36, "TypeError: 'NoneType' object is not callable"),
+        )
     )
 
+    by_id = {item.registry_id: item for item in evidence}
+    assert "linux_oom_kill_confirmation" in by_id
+    assert "host_oom_task_killed" in by_id
+    # Real coordinates, and no position in a log these lines are not in.
+    assert by_id["host_oom_task_killed"].source == "slurm_out/x.out"
+    assert by_id["host_oom_task_killed"].source_line == 35
+    assert by_id["host_oom_task_killed"].line is None
+    # The teardown the log does end with must not be read as the kill.
+    assert "host_oom_task_killed" not in {
+        item.registry_id for item in evidence if item.source_line == 36
+    }
 
-def test_the_snapshot_carries_the_evidence_after_the_logs_own_lines(experiment):
+
+def test_the_snapshot_carries_the_evidence_beside_the_log_not_inside_it(experiment):
+    """The seam. The log's own lines are untouched and keep their own numbers;
+    what another file said travels beside them, with the number it has there.
+    """
+
     base, logs, slurm_out = experiment
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
     _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
@@ -377,15 +370,16 @@ def test_the_snapshot_carries_the_evidence_after_the_logs_own_lines(experiment):
     )
     snapshot = factory(cycle).snapshot()
 
-    own = APP_LOG_TAIL.splitlines()
-    assert list(snapshot.lines)[: len(own)] == own
-    appended = list(snapshot.lines)[len(own) :]
-    assert appended[0].startswith("---")
-    assert any("oom_kill events" in line for line in appended)
-    assert any("Out Of Memory" in line for line in appended)
-    # Provenance travels in the text, because these line numbers are positions
-    # in this view and exist in no file.
-    assert all(f"[slurm_out/slurm-{JOB}_58.out:" in line for line in appended[1:])
+    # Nothing was added to the log, so nothing acquired a number that is a
+    # position in a buffer and exists in no file.
+    assert list(snapshot.lines) == APP_LOG_TAIL.splitlines()
+
+    found = snapshot.sibling_lines
+    assert any("oom_kill events" in line.text for line in found)
+    assert any("Out Of Memory" in line.text for line in found)
+    assert {line.source for line in found} == {f"slurm_out/slurm-{JOB}_58.out"}
+    # Real positions in that file, which a reader can look up.
+    assert all(line.source_line is not None for line in found)
     # The byte size still describes the file on disk.
     assert snapshot.byte_size == os.path.getsize(cycle)
 
@@ -413,10 +407,6 @@ def test_a_probe_finding_nothing_leaves_the_source_as_it_was(experiment):
     snapshot = source.snapshot()
     assert isinstance(snapshot, LogSnapshot)
     assert list(snapshot.lines) == APP_LOG_TAIL.splitlines()
-
-
-def test_evidence_with_no_lines_renders_nothing():
-    assert SiblingEvidence(heading="h", lines=()).rendered() == ()
 
 
 def test_the_mtime_places_the_record_rather_than_the_marker_inside_it(experiment):
@@ -576,7 +566,7 @@ def test_l0_reads_the_appended_lines_as_a_host_oom(experiment):
     )
 
 
-def test_the_appended_lines_reach_the_model_whole(experiment):
+def test_the_evidence_reaches_the_model_whole_and_says_where_it_came_from(experiment):
     """A probe already judged these lines relevant; L0B must not re-select them.
 
     The lines that decide these cases are often the ones no registry row
@@ -598,24 +588,24 @@ def test_the_appended_lines_reach_the_model_whole(experiment):
         (lambda path: host_oom.probe(path, allowed_root=str(base)),),
     )
     snapshot = factory(cycle).snapshot()
-    assert snapshot.appended_line_count == 3
+    assert len(snapshot.sibling_lines) == 2
 
     finalized = finalize_log_snapshot(snapshot)
-    appended = finalized.bundle.sibling_evidence
-    assert [item["line"] for item in appended] == [
-        snapshot.line_count - 2,
-        snapshot.line_count - 1,
-        snapshot.line_count,
-    ]
+    found = finalized.bundle.sibling_evidence
+    assert [item["source"] for item in found] == [f"slurm_out/slurm-{JOB}_58.out"] * 2
+    assert all(isinstance(item["source_line"], int) for item in found)
+    # No position in the log under analysis is claimed for any of them.
+    assert all("line" not in item for item in found)
 
     view = build_l0_model_facing_view(finalized.bundle, finalized.decision_evidence)
     shown = json.dumps(view.evidence_bundle)
-    for item in appended:
+    for item in found:
         assert item["text"][:60] in shown
+        assert item["source"] in shown
 
     # Buried at the end of a quarter-million characters these went unread, so
     # the narrative the model is told to read first announces them.
-    assert view.failure_narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert view.failure_narrative["events"][0]["kind"] == "sibling_evidence_read"
     assert list(view.evidence_bundle)[0] == "sibling_evidence"
 
 
@@ -626,7 +616,7 @@ def test_a_log_with_no_probe_evidence_reports_none(experiment):
     cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
 
     snapshot = LocalLogSource(cycle).snapshot()
-    assert snapshot.appended_line_count == 0
+    assert snapshot.sibling_lines == ()
     assert finalize_log_snapshot(snapshot).bundle.sibling_evidence == ()
 
 
@@ -697,11 +687,13 @@ def test_the_sibling_narrative_event_resolves(experiment):
     finalized = finalize_log_snapshot(factory(cycle).snapshot())
     narrative = build_failure_narrative(finalized.bundle, finalized.decision_evidence)
 
-    assert narrative["events"][0]["kind"] == "sibling_evidence_appended"
+    assert narrative["events"][0]["kind"] == "sibling_evidence_read"
+    # The event cites no line in this log, because these lines are not in it.
+    assert narrative["events"][0].get("line") is None
     assert narrative_references_resolve(finalized.bundle, narrative)
 
 
-def test_a_replayed_bundle_still_carries_the_appended_lines(experiment, tmp_path):
+def test_a_replayed_bundle_still_carries_the_sibling_evidence(experiment, tmp_path):
     """A written bundle is replayed instead of re-reading the log.
 
     The encoder wrote these and the reader dropped them, so a replay
@@ -732,208 +724,14 @@ def test_a_replayed_bundle_still_carries_the_appended_lines(experiment, tmp_path
     assert replayed.sibling_evidence == bundle.sibling_evidence
 
 
-# --- placing the block by its own clock ---------------------------------
-
-
-def test_the_block_lands_before_the_lines_that_came_after_it(experiment):
-    """The ordering objection on #540, answered with the clock both sides use.
-
-    An OOM record written at 03:02 belongs before teardown written at 03:04,
-    not after it. Appended at the end it read as the last thing that happened,
-    which on a measured cycle was wrong by 109 to 429 seconds.
-    """
-
-    _, logs, slurm_out = experiment
-    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
-    path = logs / "ordered.log"
-    path.write_text(
-        "\n".join(
-            [
-                " 0: [2026-09-15 18:10:00] iteration 100/200 | elapsed 1.2",
-                " 0: [2026-09-15 18:12:00] iteration 110/200 | elapsed 1.2",
-                " 7: [2026-09-15 18:20:00] Exception ignored in atexit callback",
-                " 7: [2026-09-15 18:21:00] TypeError: 'NoneType' object is not callable",
-            ]
-        )
-        + "\n"
-    )
-    base = LocalLogSource(str(path))
-
-    def probe(_log_path, **_kwargs):
-        return SiblingEvidence(
-            heading="--- the scheduler's own output ---",
-            lines=(
-                SiblingLine(
-                    origin="slurm_out/slurm-1_0.out",
-                    origin_line=34,
-                    text=" 7: [Sep 15 18:15:00.100000 1 slurmstepd] error: Detected 4 oom_kill events",
-                ),
-            ),
-        )
-
-    source = SiblingEvidenceSource(base, probes=[probe])
-    texts = [item.text for item in source.snapshot().line_store.log_lines()]
-
-    record = next(i for i, text in enumerate(texts) if "oom_kill" in text)
-    teardown = next(i for i, text in enumerate(texts) if "atexit" in text)
-    iteration = next(i for i, text in enumerate(texts) if "18:12:00" in text)
-    assert iteration < record < teardown, texts
-    assert cycle  # the fixture's own log is untouched
-
-
-def test_a_log_with_no_clock_keeps_the_block_at_the_end(experiment):
-    """Nothing to place it against, so the old behaviour is the right one."""
-
-    _, logs, _ = experiment
-    path = logs / "unstamped.log"
-    path.write_text(" 0: usage: pretrain.py [-h]\n 0:   [--some-flag SOME_FLAG]\n")
-
-    def probe(_log_path, **_kwargs):
-        return SiblingEvidence(
-            heading="--- the scheduler's own output ---",
-            lines=(
-                SiblingLine(
-                    origin="slurm_out/slurm-1_0.out",
-                    origin_line=34,
-                    text=" 7: [Sep 15 18:15:00.100000 1 slurmstepd] error: Detected 4 oom_kill events",
-                ),
-            ),
-        )
-
-    source = SiblingEvidenceSource(LocalLogSource(str(path)), probes=[probe])
-    texts = [item.text for item in source.snapshot().line_store.log_lines()]
-    assert "oom_kill" in texts[-1], texts
-
-
-# --- the four findings review raised on the placement -------------------
-
-
-def _stamped_log(path, count, *, start_hour=1):
-    """A log long enough that the anchor sampler actually samples."""
-
-    lines = []
-    for i in range(count):
-        moment = start_hour * 3600 + i
-        h, m, s = moment // 3600, (moment % 3600) // 60, moment % 60
-        lines.append(f" 0: [2026-09-15 {h:02d}:{m:02d}:{s:02d}] iteration {i}/{count}")
-    path.write_text("\n".join(lines) + "\n")
-    return path
-
-
-def _probe_at(stamp_text, origin_line=34):
-    def probe(_log_path, **_kwargs):
-        return SiblingEvidence(
-            heading="--- the scheduler's own output ---",
-            lines=(
-                SiblingLine(
-                    origin="slurm_out/slurm-1_0.out",
-                    origin_line=origin_line,
-                    text=f" 7: [{stamp_text} 1 slurmstepd] error: Detected 4 oom_kill events",
-                ),
-            ),
-        )
-
-    return probe
-
-
-def test_a_kill_after_the_last_sampled_anchor_still_precedes_what_follows(experiment):
-    """Review on #552: anchors stop short of the end of the file.
-
-    Sampling 64 points of a 64,000-line log leaves a thousand lines past the
-    final anchor. A kill in that stretch was being sent to the very end,
-    which is the bug the whole change exists to remove - just moved to the
-    last one per cent of the file.
-    """
-
-    _, logs, _ = experiment
-    path = _stamped_log(logs / "long.log", 4000)
-    total = len(path.read_text().splitlines())
-    # Anchors are sampled every total/64 lines, so the last one sits near
-    # line 3969 of 4000. 02:06:30 is past it and still well short of the end.
-    # The half second keeps the assertion off the tie rule: a stamp equal to a
-    # line's own is placed after that line, which is its own question.
-    source = SiblingEvidenceSource(
-        LocalLogSource(str(path)), probes=[_probe_at("Sep 15 02:06:30.500000")]
-    )
-    store = source.snapshot().line_store
-
-    assert store.insert_at is not None
-    assert store.insert_at < total, "a kill before the end must not be sent to the end"
-    before = store.line(store.insert_at - 1)
-    after = store.line(store.insert_at + store.appended_line_count)
-    assert "02:06:30" in before, before
-    assert "02:06:31" in after, after
-
-
-def test_a_kill_after_midnight_does_not_sort_before_the_old_year(experiment):
-    """Review on #552: two of the four stamp shapes carry no year."""
-
-    _, logs, _ = experiment
-    path = logs / "newyear.log"
-    path.write_text(
-        "\n".join(
-            [
-                " 0: [2026-12-31 23:58:00] iteration 10/20",
-                " 0: [2026-12-31 23:59:00] iteration 11/20",
-                " 7: [2027-01-01 00:05:00] Exception ignored in atexit callback",
-            ]
-        )
-        + "\n"
-    )
-    source = SiblingEvidenceSource(
-        LocalLogSource(str(path)), probes=[_probe_at("Jan 01 00:01:00.000000")]
-    )
-    texts = [item.text for item in source.snapshot().line_store.log_lines()]
-
-    record = next(i for i, text in enumerate(texts) if "oom_kill" in text)
-    old_year = next(i for i, text in enumerate(texts) if "23:59:00" in text)
-    new_year = next(i for i, text in enumerate(texts) if "atexit" in text)
-    assert old_year < record < new_year, texts
-
-
-def test_the_bundle_reads_the_block_where_it_was_placed(experiment):
-    """Review on #552: taking the last N lines returns teardown instead.
-
-    The finalized bundle must carry the probe's own heading and records, not
-    whatever the run happened to write after the moment they describe.
-    """
-
-    _, logs, _ = experiment
-    path = logs / "placed.log"
-    path.write_text(
-        "\n".join(
-            [
-                " 0: [2026-09-15 18:10:00] iteration 100/200",
-                " 7: [2026-09-15 18:20:00] Exception ignored in atexit callback",
-                " 7: [2026-09-15 18:21:00] TypeError: 'NoneType' object is not callable",
-            ]
-        )
-        + "\n"
-    )
-    source = SiblingEvidenceSource(
-        LocalLogSource(str(path)), probes=[_probe_at("Sep 15 18:15:00.000000")]
-    )
-    snapshot = source.snapshot()
-    store = snapshot.line_store
-    first, last = store.appended_span
-    # The block is genuinely mid-file, or the rest of this proves nothing.
-    assert last < store.line_count
-
-    bundle = build_l0_bundle(str(path), source_log=snapshot)
-    texts = [str(item.get("text") or "") for item in (bundle.sibling_evidence or ())]
-    assert texts, "the bundle carried no sibling evidence at all"
-    assert any("oom_kill" in text for text in texts), texts
-    assert not any("atexit" in text for text in texts), texts
-    assert not any("NoneType" in text for text in texts), texts
-
-
 def test_a_saved_bundle_replays_against_the_log_alone(experiment):
     """Review on #540: preparation for a replay reads the log without probes.
 
-    The bundle counts the lines a probe added; preparation does not. The two
-    line counts then disagree and the replay is rejected before it starts, on
-    a log that never changed. Reading the bundle back is not enough to show
-    this - it only appears once the replay is actually finalized.
+    When the evidence was carried inside the log, the bundle counted lines
+    that preparation did not, the two counts disagreed, and the replay was
+    rejected on a log that never changed - which took a restored view to work
+    around. Carried beside the log there is nothing to restore: the count the
+    bundle holds is the log's own either way.
     """
 
     _, logs, _ = experiment
@@ -952,22 +750,16 @@ def test_a_saved_bundle_replays_against_the_log_alone(experiment):
             )
         ],
     )
-    widened = source.snapshot()
-    bundle = build_l0_bundle(str(path), source_log=widened)
-    assert bundle.line_count > widened.line_store.base_line_count
+    snapshot = source.snapshot()
+    bundle = build_l0_bundle(str(path), source_log=snapshot)
 
-    # Replay prepares from the log alone, exactly as the runtime does.
+    # The log's own line count, with or without the probe.
+    assert bundle.line_count == LocalLogSource(str(path)).snapshot().line_count
+
     finalized = finalize_log_snapshot(
         source_log=LocalLogSource(str(path)).snapshot(), l0_bundle=bundle
     )
-
     assert finalized.source_log.line_count == bundle.line_count
-    # The restored view must resolve the bundle's own line numbers, not just
-    # add up to the same total: every line number in the bundle is a position
-    # in the widened view, so a replay reading the narrow one would resolve
-    # them to whatever the run wrote there instead.
-    first, last = widened.appended_span
-    store = finalized.source_log.line_store
-    block = [store.line(n) or "" for n in range(first, last + 1)]
-    assert any("oom_kill" in text for text in block), block
-    assert not any("atexit" in text for text in block), block
+    # And the evidence is still there, keyed to the file it is really in.
+    assert [item["source"] for item in bundle.sibling_evidence] == ["slurm_out/slurm-1_0.out"]
+    assert [item["source_line"] for item in bundle.sibling_evidence] == [34]
