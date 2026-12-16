@@ -118,7 +118,9 @@ extend_skip_glob = [
     "clean.py",
     "*_pb2.py",
     "*_pb2_grpc.py",
-    "*_pb2.pyi"
+    "*_pb2.pyi",
+    # Native checkpointing sorts its imports with the ruff configuration in its own pyproject.toml
+    "nvrx_checkpointing/*",
 ]
 
 [tool.black]
@@ -138,6 +140,8 @@ force-exclude = '''
   | ^\/build.py\/
   | ^\/clean.py\/
   | src/.*/proto/.*_pb2(_grpc)?\.py
+  # Native checkpointing formats with the ruff configuration in its own pyproject.toml
+  | ^/nvrx_checkpointing/
 )
 '''
 
@@ -147,6 +151,8 @@ extend-exclude = [
     "build.py",
     "clean.py",
     "**/proto/*_pb2*.py",
+    # Native checkpointing lints with the ruff configuration in its own pyproject.toml
+    "./nvrx_checkpointing",
 ]
 
 [tool.ruff.lint]
@@ -166,6 +172,8 @@ ignore_missing_imports = true
 # it also stops a hang in C code, such as a collective.
 timeout = 120
 timeout_method = "thread"
+# Native checkpointing's tests run from nvrx_checkpointing/tests with their own pytest.ini and need its native build
+addopts = "--ignore=nvrx_checkpointing"
 markers = [
     "distributed: needs a torch.distributed process group; run it under torchrun",
     "min_world_size(n): distributed test that needs at least n ranks",

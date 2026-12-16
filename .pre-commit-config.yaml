@@ -19,3 +19,5 @@ repos:
     rev: v0.6.9
     hooks:
       - id: ruff
+        # Native checkpointing lints with the ruff configuration in its own pyproject.toml
+        exclude: ^nvrx_checkpointing/
