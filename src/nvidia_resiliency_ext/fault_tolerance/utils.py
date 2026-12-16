@@ -646,21 +646,31 @@ def _parse_hostname_prefix_suffix(name: str) -> Optional[tuple[str, int, str]]:
     return (m.group(1), int(m.group(2)), m.group(2))
 
 
-def _numbers_to_slurm_ranges(numbers: list[int], pad: int) -> list[str]:
-    """Turn sorted unique numbers into SLURM range parts, e.g. [1,2,3,5] -> ['001-003', '005']."""
-    if not numbers:
-        return []
+def _hostname_sort_key(name: str) -> tuple:
+    """The order of short host names in a node list: by prefix, then number, then suffix as
+    written (node1 and node01 are different hosts); names without a numeric suffix last."""
+    p = _parse_hostname_prefix_suffix(name)
+    return (0, p[0], p[1], p[2]) if p else (1, name, 0, "")
+
+
+def _suffixes_to_slurm_ranges(suffixes: list[str]) -> list[str]:
+    """Turn numeric suffixes as written in host names, unique and sorted by number, into SLURM
+    range parts, e.g. ["001", "002", "003", "005"] -> ["001-003", "005"].
+
+    A part expands to each number from its first to its last, zero padded to the width of its
+    first (as SLURM and _expand_slurm_node_part do). A suffix joins the range before it only if
+    that padding writes it as it is, so every host name comes back unchanged:
+    ["9", "10"] -> ["9-10"], ["66", "158"] -> ["66", "158"], ["9", "010"] -> ["9", "010"].
+    """
     ranges: list[str] = []
-    start = end = numbers[0]
-    for n in numbers[1:]:
-        if n == end + 1:
-            end = n
-        else:
-            s, e = str(start).zfill(pad), str(end).zfill(pad)
-            ranges.append(f"{s}-{e}" if start != end else s)
-            start = end = n
-    s, e = str(start).zfill(pad), str(end).zfill(pad)
-    ranges.append(f"{s}-{e}" if start != end else s)
+    for suffix in suffixes:
+        if ranges:
+            first, _, last = ranges[-1].partition("-")
+            number = int(suffix)
+            if number == int(last or first) + 1 and str(number).zfill(len(first)) == suffix:
+                ranges[-1] = f"{first}-{suffix}"
+                continue
+        ranges.append(suffix)
     return ranges
 
 
@@ -678,6 +688,9 @@ def hostnames_to_slurm_nodelist(addrs: list) -> str:
     pattern prefix + numeric suffix, produces e.g. "node[001-002,005]". Otherwise
     returns comma-separated list of (short) hostnames.
 
+    Hosts are listed once each, in slurm_sort_addrs order, and slurm_nodelist_to_hostnames
+    gives back each name as written: "gpu-66" and "gpu-158" give "gpu-[66,158]".
+
     Args:
         addrs: List of participant addresses (hostname or FQDN).
 
@@ -686,46 +699,34 @@ def hostnames_to_slurm_nodelist(addrs: list) -> str:
     """
     if not addrs:
         return ""
-    short_names = [short_hostname(a) for a in addrs if a]
+    short_names = sorted({short_hostname(a) for a in addrs if a}, key=_hostname_sort_key)
     if not short_names:
         return ""
 
     # Parse each name as prefix + numeric suffix; if any fail, return comma-separated list.
-    parsed: list[tuple[str, int, str] | None] = [
-        _parse_hostname_prefix_suffix(n) for n in short_names
-    ]
+    parsed = [_parse_hostname_prefix_suffix(n) for n in short_names]
     if any(p is None for p in parsed):
-        return ",".join(sorted(set(short_names)))
+        return ",".join(short_names)
 
-    # Group by prefix; for each prefix keep unique node numbers and suffix for padding.
-    by_prefix: Dict[str, Dict[int, str]] = {}  # prefix -> {num: raw_suffix}
+    # Group by prefix, keeping the sorted order; each suffix stays as written.
+    by_prefix: Dict[str, list[str]] = {}  # prefix -> [raw_suffix]
     for p in parsed:
         assert p is not None  # we returned above if any were None
-        prefix, num, raw_suffix = p
-        by_prefix.setdefault(prefix, {})[num] = raw_suffix  # same num keeps one suffix
+        prefix, _, raw_suffix = p
+        by_prefix.setdefault(prefix, []).append(raw_suffix)
 
-    result_parts = []
-    for prefix in sorted(by_prefix.keys()):
-        num_to_suffix = by_prefix[prefix]
-        nums = sorted(num_to_suffix.keys())
-        pad = max(len(num_to_suffix[n]) for n in nums)
-        range_strs = _numbers_to_slurm_ranges(nums, pad)
-        result_parts.append(f"{prefix}[{','.join(range_strs)}]")
-    return ",".join(result_parts)
+    return ",".join(
+        f"{prefix}[{','.join(_suffixes_to_slurm_ranges(suffixes))}]"
+        for prefix, suffixes in by_prefix.items()
+    )
 
 
 def slurm_sort_addrs(addrs: list) -> list:
     """Return addrs sorted by the same key as hostnames_to_slurm_nodelist.
 
-    Sorts by (prefix_alpha, numeric_suffix). Unparseable names sort last.
+    Sorts by (prefix_alpha, numeric_suffix, suffix as written). Unparseable names sort last.
     """
-
-    def _sort_key(addr: str):
-        short = short_hostname(addr)
-        p = _parse_hostname_prefix_suffix(short)
-        return (0, p[0], p[1]) if p else (1, short, 0)
-
-    return sorted(addrs, key=_sort_key)
+    return sorted(addrs, key=lambda addr: _hostname_sort_key(short_hostname(addr)))
 
 
 def ranks_to_range_str(ranks: list[int]) -> str:
@@ -776,7 +777,7 @@ def _expand_slurm_node_part(part: str) -> list[str]:
     names = []
     for item in ranges.rstrip("]").split(","):
         first, _, last = item.partition("-")
-        width = len(first)  # zero padding, as written by _numbers_to_slurm_ranges
+        width = len(first)  # zero padding, as written by _suffixes_to_slurm_ranges
         for number in range(int(first), int(last or first) + 1):
             names.append(f"{prefix}{str(number).zfill(width)}")
     return names
