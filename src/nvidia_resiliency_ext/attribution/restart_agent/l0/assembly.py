@@ -2697,7 +2697,10 @@ def _canonicalize_episode_primary(
         # before the teardown the log then wrote, and is its cause. Taking
         # the episode's terminal exception there would report the consequence
         # and drop the cause, which is the case this evidence settles.
-        if sourced_order is not None and sourced_order < terminal_line:
+        # <=, not <: order_position returns the line a record falls
+        # *before*, so a kill that lands on the exception's own line
+        # still precedes it.
+        if sourced_order is not None and sourced_order <= terminal_line:
             continue
         if (
             _BARE_PROCESS_KILLED_RE.search(episode.terminal_exception_quote or "")

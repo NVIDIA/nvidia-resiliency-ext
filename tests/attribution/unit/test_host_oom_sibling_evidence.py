@@ -763,3 +763,143 @@ def test_a_saved_bundle_replays_against_the_log_alone(experiment):
     # And the evidence is still there, keyed to the file it is really in.
     assert [item["source"] for item in bundle.sibling_evidence] == ["slurm_out/slurm-1_0.out"]
     assert [item["source_line"] for item in bundle.sibling_evidence] == [34]
+
+
+# --- what a record from another file still has to carry -------------------
+
+
+def test_a_kill_carries_the_identity_history_matches_on():
+    """Review on #563: a sibling primary with no root fingerprint makes L3
+    report missing_root_fingerprint, so a job being OOM-killed every cycle
+    never accumulates against its retry budget - which is the one thing
+    repeated host OOM has to do."""
+
+    evidence = classify_sibling_lines((SourceLine("slurm_out/slurm-1_0.out", 35, SRUN_OOM_LINE),))
+
+    killed = next(item for item in evidence if item.registry_id == "host_oom_task_killed")
+    assert killed.root_fingerprint
+    assert killed.root_fingerprint_source == "l0_registry"
+
+
+def test_two_cycles_killed_the_same_way_share_one_identity():
+    """The fingerprint has to be stable across cycles, or each kill looks new
+    and the budget never exhausts."""
+
+    first = classify_sibling_lines((SourceLine("slurm_out/slurm-1_0.out", 35, SRUN_OOM_LINE),))
+    second = classify_sibling_lines((SourceLine("slurm_out/slurm-2_7.out", 412, SRUN_OOM_LINE),))
+
+    assert first[0].root_fingerprint == second[0].root_fingerprint
+
+
+def test_the_public_payload_says_where_the_evidence_is():
+    """A citation that cannot be opened is not a citation. ``line`` is null
+    for a record that is not in this log, so the file and the line inside it
+    have to travel in the payload a reader actually gets."""
+
+    evidence = classify_sibling_lines((SourceLine("slurm_out/slurm-1_0.out", 35, SRUN_OOM_LINE),))
+    payload = evidence[0].to_failure_payload()
+
+    assert payload["source"] == "slurm_out/slurm-1_0.out"
+    assert payload["source_line"] == 35
+    assert payload["line"] is None
+    # An ordering is not a location, and must not read like one.
+    assert "order_line" not in payload
+
+
+def test_a_bundle_written_before_this_change_still_replays(experiment, tmp_path):
+    """Review on #563: rows written as line/text carry no source, and a reader
+    that indexes one raises before analysis starts.
+
+    Built by writing a real bundle and rewriting only its sibling rows to the
+    shape the previous design wrote, which is the case that actually occurs.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.codec import (
+        read_l0_bundle,
+        write_l0_bundle,
+    )
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    cycle = _cycle_log(logs, 0, mtime=BASE + CYCLE)
+    _batch_output(slurm_out, 58, oom=True, at=BASE + CYCLE - 100)
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda path: host_oom.probe(path, allowed_root=str(base)),),
+    )
+    bundle = finalize_log_snapshot(factory(cycle).snapshot()).bundle
+    assert bundle.sibling_evidence
+
+    written = tmp_path / "legacy.json"
+    write_l0_bundle(str(written), bundle)
+    payload = json.loads(written.read_text())
+    payload["bundle"]["sibling_evidence"] = [
+        {"line": 7 + index, "text": row["text"]}
+        for index, row in enumerate(payload["bundle"]["sibling_evidence"])
+    ]
+    written.write_text(json.dumps(payload))
+
+    restored = read_l0_bundle(str(written), expected_log_path=cycle)
+
+    assert [item["text"] for item in restored.sibling_evidence] == [
+        row["text"] for row in payload["bundle"]["sibling_evidence"]
+    ]
+    assert restored.sibling_evidence[0]["line"] == 7
+    assert "source" not in restored.sibling_evidence[0]
+
+
+def test_a_kill_on_the_exceptions_own_line_still_precedes_it(experiment):
+    """Review on #563: order_position returns the line a record falls
+    *before*, so a kill stamped between the last progress line and the
+    terminal exception lands on that exception's line. Comparing with ``<``
+    then lets the episode rename the kill to the exception it caused.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.streaming import finalize_log_snapshot
+
+    base, logs, slurm_out = experiment
+    path = logs / f"run_{JOB}_date_26-09-15_time_18-12-35_cycle0.log"
+    # Progress, then the exception, written around the moment the kill
+    # carries so that the only line it can be placed before is the
+    # exception's own. Derived rather than guessed: the stepd stamp is on the
+    # node's clock, which is not the clock the cycle bounds are on.
+    kill_at = BASE + CYCLE - 100
+    kill_local = kill_at + NODE_CLOCK_OFFSET - KILL_TO_CLOSE
+
+    def _app(moment: float) -> str:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(moment))
+
+    path.write_text(
+        f" 0: [{_app(kill_local - 60)}] iteration 100/200"
+        " | elapsed time per iteration (ms): 900\n"
+        f" 3: [{_app(kill_local + 60)}] RuntimeError: CUDA error:"
+        " unspecified launch failure\n"
+    )
+    os.utime(path, (BASE + CYCLE, BASE + CYCLE))
+    infos = logs.parent / "nvrx" / JOB / "cycle_infos"
+    infos.mkdir(parents=True, exist_ok=True)
+    (infos / f"cycle_info.{JOB}.0.0").write_text(
+        json.dumps(
+            {
+                "job_id": JOB,
+                "cycle_number": 0,
+                "cycle_start_time": _utc(BASE),
+                "cycle_end_time": _utc(BASE + CYCLE),
+            }
+        )
+    )
+    _batch_output(slurm_out, 58, oom=True, at=kill_at)
+
+    factory = sibling_evidence_log_source_factory(
+        LocalLogSource,
+        (lambda p: host_oom.probe(p, allowed_root=str(base)),),
+    )
+    snapshot = factory(str(path)).snapshot()
+    placed = {line.order_line for line in snapshot.sibling_lines}
+    assert placed == {2}, f"the fixture must put the kill on the exception's line, got {placed}"
+
+    bundle = finalize_log_snapshot(snapshot).bundle
+    primary = bundle.deterministic_primary_candidate
+
+    assert primary is not None
+    assert primary.registry_id == "host_oom_task_killed"

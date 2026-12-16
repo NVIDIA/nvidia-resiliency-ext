@@ -245,6 +245,7 @@ def _sibling_evidence_event(bundle: L0Bundle) -> dict[str, Any] | None:
     found = bundle.sibling_evidence
     if not found:
         return None
+    # A bundle written before these became their own stream names no file.
     sources = sorted({str(item.get("source")) for item in found if item.get("source")})
     named = ", ".join(sources) if sources else "files beside this log"
     return _event(

@@ -787,6 +787,10 @@ class FailureEvidence:
             "causal_role": self.causal_role,
             "failure_iteration": self.failure_iteration,
             "line": self.line,
+            # What a reader opens when the evidence is not in this log.
+            # order_line stays internal: it is an ordering, not a location.
+            "source": self.source,
+            "source_line": self.source_line,
             "rank": self.rank,
             "phase": self.phase,
             "node": self.node,

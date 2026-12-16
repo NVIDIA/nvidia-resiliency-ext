@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 from ..identity import extract_gpu, extract_node, extract_rank, normalized_pattern
 from ..models import CausalRole, FailureEvidence, FaultOutcome, RegistryRole
-from .registry import match_registry, signature_for
+from .registry import match_registry, root_fingerprint, signature_for
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,13 @@ def classify_sibling_lines(lines: tuple[SourceLine, ...]) -> tuple[FailureEviden
                 FailureEvidence(
                     failure_class=row.registry_id,
                     signature=signature_for(row, item.text),
-                    root_fingerprint=None,
+                    # The same identity a registry row gets when the log
+                    # itself carries the line. Without it L3 reports
+                    # missing_root_fingerprint and a job being OOM-killed
+                    # every cycle never accumulates against its retry budget,
+                    # which is the one thing repeated host OOM has to do.
+                    root_fingerprint=root_fingerprint(row, item.text),
+                    root_fingerprint_source="l0_registry",
                     # Terminal because of what the record is, not where it
                     # sits: the scheduler is reporting that it killed the
                     # process. Leaving this unset reads as "unknown", and

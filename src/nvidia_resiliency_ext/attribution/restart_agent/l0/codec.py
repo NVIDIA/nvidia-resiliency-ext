@@ -146,10 +146,18 @@ def _sibling_evidence_line(value: Any) -> dict[str, Any]:
     """
 
     payload = _mapping(value, "sibling_evidence")
-    restored: dict[str, Any] = {
-        "source": str(payload["source"]),
-        "text": str(payload["text"]),
-    }
+    restored: dict[str, Any] = {"text": str(payload["text"])}
+
+    # Rows written before these lines became their own stream carry the
+    # position they were given inside the log and no source at all. The
+    # version is unchanged because what a row *means* is unchanged, so a
+    # reader that rejected them would reject bundles it wrote itself.
+    if payload.get("source") is None:
+        line = payload.get("line")
+        restored["line"] = None if line is None else int(line)
+        return restored
+
+    restored["source"] = str(payload["source"])
     source_line = payload.get("source_line")
     restored["source_line"] = None if source_line is None else int(source_line)
     for key in ("registry_id", "role"):
