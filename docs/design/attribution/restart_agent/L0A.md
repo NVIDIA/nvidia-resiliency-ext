@@ -325,7 +325,12 @@ A ranked traceback is one rank-local sequence even when thousands of other
 ranks render frames between its lines. L0A closes that traceback at the first
 explicit exception summary from the same rank, unless that rank starts another
 traceback first. The traceback header remains the episode start; the explicit
-exception is its terminal identity. Unranked tracebacks retain a bounded
+exception is its terminal identity and does not consume a second episode
+candidate slot, even when the traceback spans many physical lines. Repeated
+rank observations belonging to one distributed incident do not independently
+exhaust the episode candidate limit; the incident retains their rank and source
+evidence. Separate failures and failures separated by progress remain distinct.
+Unranked tracebacks retain a bounded
 physical-line scan because no rank key is available for safe correlation.
 
 The reconstructed story has this general shape:

@@ -10,6 +10,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import datetime
+from heapq import merge
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping, Sequence, overload
 
@@ -2705,10 +2706,22 @@ def _build_failure_episodes(
     if not terminal_lines:
         return []
 
+    traceback_terminals = _ranked_traceback_terminal_map(lines)
+    terminal_tracebacks = {terminal: start for start, terminal in traceback_terminals.items()}
+    incident_by_line = {
+        line_no: incident.incident_id
+        for incident in distributed_failure_incidents
+        for line_no in incident.member_event_lines
+    }
     starts: list[int] = []
     seen_terminal_keys: set[str] = set()
+    candidate_groups: set[tuple[str, str | int]] = set()
+    incident_samples: dict[str, int] = defaultdict(int)
+    previous_incident_id: str | None = None
     for line_no in terminal_lines:
-        start_line = _traceback_start_for_line(lines, line_no, lower_bound=min_line)
+        start_line = terminal_tracebacks.get(line_no)
+        if start_line is None or start_line < min_line:
+            start_line = _traceback_start_for_line(lines, line_no, lower_bound=min_line)
         terminal_key = (
             f"traceback:{start_line}"
             if _TRACEBACK_RE.search(text_by_line.get(start_line, ""))
@@ -2719,8 +2732,22 @@ def _build_failure_episodes(
         seen_terminal_keys.add(terminal_key)
         if start_line in starts:
             continue
+        terminal_line = traceback_terminals.get(start_line, line_no)
+        incident_id = incident_by_line.get(terminal_line)
+        if incident_id is not None:
+            # Keep a second rendering for episode consolidation; the incident
+            # retains the complete fanout even when later renderings are omitted.
+            if incident_samples[incident_id] >= 2 or (
+                incident_samples[incident_id] and previous_incident_id != incident_id
+            ):
+                continue
+            incident_samples[incident_id] += 1
+            candidate_groups.add(("incident", incident_id))
+        else:
+            candidate_groups.add(("start", start_line))
         starts.append(start_line)
-        if len(starts) >= MAX_FAILURE_EPISODES:
+        previous_incident_id = incident_id
+        if len(candidate_groups) >= MAX_FAILURE_EPISODES:
             break
 
     episodes: list[FailureEpisode] = []
@@ -3112,10 +3139,18 @@ def _consolidate_failure_episodes(
             )
         )
         relations = {relation for _, relation in group if relation is not None}
-        if relations.issubset({"distributed_fanout", "distributed_timeout_wave"}):
+        if relations.issubset({"distributed_fanout", "distributed_timeout_wave"}) and (
+            "distributed_timeout_wave" in relations
+            or _timed_operation_identity(causal.terminal_exception_quote) is not None
+        ):
             reason = (
                 "consolidated distributed timeout wave; earliest observed terminal "
                 f"timeout at line {causal.terminal_exception_line}"
+            )
+        elif relations == {"distributed_fanout"}:
+            reason = (
+                "consolidated distributed exception fanout; earliest observed exception "
+                f"at line {causal.terminal_exception_line}"
             )
         else:
             reason = (
@@ -3190,17 +3225,22 @@ def _episode_relation(
 ) -> str | None:
     previous_terminal = previous.terminal_exception_line or previous.start_line
     current_start = current.start_line
+    current_terminal = current.terminal_exception_line or current.start_line
+    first_terminal, last_terminal = sorted((previous_terminal, current_terminal))
+    if (
+        previous_terminal != current_terminal
+        and not any(first_terminal < line_no < last_terminal for line_no in progress.progress_lines)
+        and any(
+            previous_terminal in incident.member_event_lines
+            and current_terminal in incident.member_event_lines
+            for incident in distributed_failure_incidents
+        )
+    ):
+        return "distributed_fanout"
     if current_start <= previous_terminal:
         return None
     if any(previous_terminal < line_no < current_start for line_no in progress.progress_lines):
         return None
-    current_terminal = current.terminal_exception_line or current.start_line
-    if any(
-        previous_terminal in incident.member_event_lines
-        and current_terminal in incident.member_event_lines
-        for incident in distributed_failure_incidents
-    ):
-        return "distributed_fanout"
     previous_watchdog = _WATCHDOG_EXCEPTION_RE.search(previous.terminal_exception_quote or "")
     current_watchdog = _WATCHDOG_EXCEPTION_RE.search(current.terminal_exception_quote or "")
     if (
@@ -4028,6 +4068,30 @@ def _traceback_start_for_line(
         if _TRACEBACK_RE.search(item.text):
             return item.line
     return line_no
+
+
+def _ranked_traceback_terminal_map(lines: Sequence[LogLine]) -> dict[int, int]:
+    """Associate each ranked traceback with its first same-rank terminal exception."""
+
+    if isinstance(lines, L0ObservationAccumulator):
+        traceback_starts = lines.traceback_start_lines
+        exception_summaries = lines.exception_summary_lines
+    else:
+        traceback_starts = [item for item in lines if _TRACEBACK_RE.search(item.text)]
+        exception_summaries = [item for item in lines if _EXCEPTION_SUMMARY_RE.search(item.text)]
+    pending: dict[str, int] = {}
+    terminals: dict[int, int] = {}
+    for item in merge(traceback_starts, exception_summaries, key=lambda item: item.line):
+        rank = extract_rank(item.text)
+        if rank is None:
+            continue
+        if _TRACEBACK_RE.search(item.text):
+            pending[rank] = item.line
+        elif rank in pending and not retry_lifecycle_blocks_primary(
+            classify_retry_lifecycle(item.text)
+        ):
+            terminals[pending.pop(rank)] = item.line
+    return terminals
 
 
 def _terminal_exception_line(lines: Sequence[LogLine], start_line: int) -> int | None:
