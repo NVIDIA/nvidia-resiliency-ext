@@ -1367,7 +1367,7 @@ class _RendezvousBarrierState:
             # standalone control-plane deployment there is no agent monitor loop, so this
             # wait is where the store host consumes a latched STOP verdict.
             if self.attribution_stop_requested():
-                self.signal_no_restart(RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP)
+                self._signal_no_restart_from_rendezvous(RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP)
 
             # Check for permanent shutdown (no further rounds)
             if self.is_shutdown():
@@ -1445,9 +1445,40 @@ class _RendezvousBarrierState:
 
         The shutdown key is written with ``compare_set``, so the first reason recorded
         wins and a later, less specific shutdown cannot overwrite it.
+
+        For a launcher, whose ``_round`` is the round its workers run in. A rendezvous
+        wait uses ``_signal_no_restart_from_rendezvous()`` instead.
         """
         self.set_shutdown(reason)
         self.open_rendezvous()
+
+    def _signal_no_restart_from_rendezvous(self, reason: str) -> None:
+        """``signal_no_restart()`` for a node waiting in the rendezvous.
+
+        There ``_round`` is the round being waited for or gathered, not the round that
+        runs: once that round is closed, Step 0's per-round scan moves ``_round`` to the
+        next one, not opened yet. The job controller waits there for the whole cycle.
+        Opening ``_round + 1`` would then skip the round the running launchers poll in
+        ``is_next_round_open()``: they would never read the shutdown reason, and only
+        learn of the stop when the store goes away.
+
+        So this opens the first round not opened yet, if every round from ``_round`` on is
+        closed: rounds are opened in order, so it is the round after the running one. If
+        one is open, it already woke the launchers, and its participants read the
+        shutdown key in the rendezvous; nothing is opened.
+        """
+        self.set_shutdown(reason)
+        round_id = self._round
+        while True:
+            key = round_done_key(self.run_id, round_id)
+            if not self.store.check([key]):
+                self.store.set(key, "0".encode('utf-8'))
+                log.debug(f"Opened round {round_id} for joining")
+                break
+            if int(self.store.get(key).decode('utf-8')) != 1:
+                break  # open: its participants read the shutdown key
+            round_id += 1
+        self.publish_cycle_end_as_host()  # the current cycle ended (store host only)
 
     def _host_close_round(
         self,
@@ -1487,7 +1518,7 @@ class _RendezvousBarrierState:
             # A verdict for an earlier cycle can land while this round is still gathering
             # participants. Honor it before admitting anyone into a round that will not run.
             if self.attribution_stop_requested():
-                self.signal_no_restart(RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP)
+                self._signal_no_restart_from_rendezvous(RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP)
 
             self._check_timeout_and_closure(node_desc)
 
