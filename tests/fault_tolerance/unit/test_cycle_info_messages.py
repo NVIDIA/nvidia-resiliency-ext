@@ -25,7 +25,10 @@ from nvidia_resiliency_ext.fault_tolerance.cycle_info.messages import (
     now_ms,
 )
 from nvidia_resiliency_ext.fault_tolerance.data import RankTimeout, TimeoutKind
-from nvidia_resiliency_ext.fault_tolerance.utils import range_str_to_ranks
+from nvidia_resiliency_ext.fault_tolerance.utils import (
+    range_str_to_ranks,
+    slurm_nodelist_to_hostnames,
+)
 from nvidia_resiliency_ext.shared_utils.proto import nvrx_interface_pb2 as pb
 
 # Nodes as the store host knows them (FQDN, rank order); ranks aligned with them.
@@ -274,6 +277,52 @@ def test_active_launchers_are_one_per_active_rank():
         active_ranks=(0, 1, 2),
     )
     assert (active_hosts(start), active_launchers(start)) == (["n0", "n1"], 3)
+
+
+@pytest.mark.parametrize(
+    "nodes",
+    [
+        # Suffixes of different widths.
+        ("cluster-1-gpu-158.cluster", "cluster-1-gpu-66.cluster"),
+        # A host without a numeric suffix.
+        ("n10", "head", "n9"),
+        # The same number written two ways.
+        ("node1", "node01"),
+    ],
+)
+def test_expanded_hosts_keep_their_names_and_ranks(nodes):
+    ranks = tuple(range(len(nodes)))
+    info = build_cycle_info(
+        job_id="job1",
+        attempt_index=0,
+        cycle_number=0,
+        started_at_ms=1_000,
+        active_nodes=nodes,
+        active_ranks=ranks,
+        standby_nodes=nodes,
+    )
+    want = {node.split(".")[0]: rank for node, rank in zip(nodes, ranks)}
+
+    hosts = active_hosts(info)
+    host_ranks = range_str_to_ranks(info.active_ranks)
+    assert len(hosts) == len(host_ranks)
+    assert dict(zip(hosts, host_ranks)) == want
+    assert sorted(slurm_nodelist_to_hostnames(info.standby_nodes)) == sorted(want)
+
+
+def test_launchers_of_one_host_keep_their_order():
+    # Two launchers on gpu-158 (ranks 0 and 2), one on gpu-66 (rank 1).
+    info = build_cycle_info(
+        job_id="job1",
+        attempt_index=0,
+        cycle_number=0,
+        started_at_ms=1_000,
+        active_nodes=("gpu-158", "gpu-66", "gpu-158"),
+        active_ranks=(0, 1, 2),
+    )
+    # The hosts in node list order, then each host's ranks in launcher order.
+    assert (info.active_nodes, info.active_ranks) == ("gpu-[66,158]", "1,0,2")
+    assert active_launchers(info) == 3
 
 
 def test_now_ms_is_integer_milliseconds():

@@ -5,6 +5,7 @@
 
 import hashlib
 import os
+import random
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +13,9 @@ import pytest
 from nvidia_resiliency_ext.fault_tolerance.utils import (
     get_infrastructure_rank,
     get_log_aggregator_shard_index,
+    hostnames_to_slurm_nodelist,
+    slurm_nodelist_to_hostnames,
+    slurm_sort_addrs,
 )
 
 
@@ -412,3 +416,89 @@ class TestGetLogAggregatorShardIndex:
             'nvidia_resiliency_ext.fault_tolerance.utils.socket.gethostname', return_value=host
         ):
             assert get_log_aggregator_shard_index(5) == want
+
+
+class TestSlurmNodelist:
+    """hostnames_to_slurm_nodelist and its inverse, slurm_nodelist_to_hostnames."""
+
+    @pytest.mark.parametrize(
+        "hosts, nodelist, expanded",
+        [
+            # Padded suffixes of one width compress into ranges.
+            (
+                ["node005", "node001", "node002"],
+                "node[001-002,005]",
+                ["node001", "node002", "node005"],
+            ),
+            # Domains are dropped, and each host is listed once.
+            (
+                ["node002.cluster", "node001.cluster", "node001"],
+                "node[001-002]",
+                ["node001", "node002"],
+            ),
+            # Unpadded suffixes of different widths keep their widths.
+            (
+                ["cluster-1-gpu-66", "cluster-1-gpu-158"],
+                "cluster-1-gpu-[66,158]",
+                ["cluster-1-gpu-66", "cluster-1-gpu-158"],
+            ),
+            # Unpadded and padded ranges across a power of ten.
+            (["n10", "n9", "n11"], "n[9-11]", ["n9", "n10", "n11"]),
+            (["n100", "n98", "n99"], "n[98-100]", ["n98", "n99", "n100"]),
+            (["n10", "n08", "n09"], "n[08-10]", ["n08", "n09", "n10"]),
+            # A suffix joins a range only if the range's padding writes it as it is.
+            (["n9", "n010", "n011"], "n[9,010-011]", ["n9", "n010", "n011"]),
+            (["n09", "n10", "n011"], "n[09-10,011]", ["n09", "n10", "n011"]),
+            # The same number written two ways is two hosts.
+            (["node1", "node01"], "node[01,1]", ["node01", "node1"]),
+            # Several prefixes, in prefix order.
+            (["b2", "a10", "a9", "b1"], "a[9-10],b[1-2]", ["a9", "a10", "b1", "b2"]),
+            # Digits and dashes before the suffix belong to the prefix.
+            (
+                ["nvl72-2-T01", "nvl72-1-T02", "nvl72-1-T01"],
+                "nvl72-1-T[01-02],nvl72-2-T[01]",
+                ["nvl72-1-T01", "nvl72-1-T02", "nvl72-2-T01"],
+            ),
+            # An all-digit name has an empty prefix.
+            (["1235", "1234"], "[1234-1235]", ["1234", "1235"]),
+            # A name without a numeric suffix gives a plain list, still in host order.
+            (["n10", "head", "n9"], "n9,n10,head", ["n9", "n10", "head"]),
+            ([], "", []),
+        ],
+    )
+    def test_round_trip(self, hosts, nodelist, expanded):
+        assert hostnames_to_slurm_nodelist(hosts) == nodelist
+        assert slurm_nodelist_to_hostnames(nodelist) == expanded
+
+    def test_padding_is_read_from_the_list(self):
+        # As in SLURM, a range is padded to the width of its first number.
+        assert slurm_nodelist_to_hostnames("gpu-[066,158],n[8-10],m[08-10]") == [
+            "gpu-066",
+            "gpu-158",
+            "n8",
+            "n9",
+            "n10",
+            "m08",
+            "m09",
+            "m10",
+        ]
+
+    def test_random_host_names_come_back_unchanged_in_host_order(self):
+        # Cycle info aligns active_ranks with this order, which slurm_sort_addrs gives.
+        rng = random.Random(0)
+        for _ in range(500):
+            hosts = set()
+            for _ in range(rng.randint(1, 30)):
+                prefix = rng.choice(["gpu-", "node", "cluster-1-gpu-"])
+                # Numbers across a power of ten, unpadded or padded to various widths.
+                low = rng.choice([0, 95, 995])
+                number = rng.randint(low, low + 12)
+                hosts.add(prefix + str(number).zfill(rng.choice([0, 0, 2, 3, 4])))
+            if rng.random() < 0.1:
+                hosts.add("login")
+            hosts = list(hosts)
+            rng.shuffle(hosts)
+
+            nodelist = hostnames_to_slurm_nodelist(hosts)
+
+            assert slurm_nodelist_to_hostnames(nodelist) == slurm_sort_addrs(hosts), nodelist
