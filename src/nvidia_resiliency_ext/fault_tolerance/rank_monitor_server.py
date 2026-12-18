@@ -244,7 +244,11 @@ class RankMonitorServer:
                 # Process.send_signal checks PID reuse against its saved creation time.
                 rank_process.send_signal(signal.SIGCONT)
                 rank_process.send_signal(sig)
-            self.logger.debug(
+            # Not debug: this is the monitor acting, and it is the only
+            # record that the ranks were stopped rather than merely late.
+            # Analysis of a section timeout cannot tell those apart without
+            # it, and the default log level is INFO.
+            self.logger.info(
                 f"Rank monitor sent SIGCONT then {sig.name} to the rank (PID={rank_process.pid})"
             )
         except Exception as e:
