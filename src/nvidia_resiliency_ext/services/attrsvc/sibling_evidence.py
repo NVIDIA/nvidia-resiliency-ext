@@ -182,13 +182,13 @@ def _instant(stamp: object) -> float | None:
     return parsed.timestamp()
 
 
-def _recorded_spans(
+def _recorded_records(
     log_path: str,
     job_id: str,
     *,
     allowed_root: str | None = None,
-) -> dict[int, tuple[float, float]]:
-    """Every cycle of this job the launcher recorded bounds for.
+) -> dict[int, tuple[float, float, dict]]:
+    """Every cycle of this job the launcher recorded, with its own payload.
 
     A cycle can be recorded more than once, because an attempt that fails
     early is retried under the same cycle number. The longest-running one is
@@ -207,7 +207,7 @@ def _recorded_spans(
     except OSError:
         return {}
 
-    spans: dict[int, tuple[float, float]] = {}
+    records: dict[int, tuple[float, float, dict]] = {}
     for name in names:
         match = _CYCLE_INFO_RE.match(name)
         if match is None or match.group("job") != job_id:
@@ -230,10 +230,56 @@ def _recorded_spans(
         if start is None or end is None or end < start:
             continue
         number = int(match.group("cycle"))
-        known = spans.get(number)
+        known = records.get(number)
         if known is None or (end - start) > (known[1] - known[0]):
-            spans[number] = (start, end)
-    return spans
+            records[number] = (start, end, payload if isinstance(payload, dict) else {})
+    return records
+
+
+def _recorded_spans(
+    log_path: str,
+    job_id: str,
+    *,
+    allowed_root: str | None = None,
+) -> dict[int, tuple[float, float]]:
+    """The bounds of :func:`_recorded_records`, without the payloads."""
+
+    return {
+        number: (start, end)
+        for number, (start, end, _) in _recorded_records(
+            log_path, job_id, allowed_root=allowed_root
+        ).items()
+    }
+
+
+def cycle_end_report(log_path: str, *, allowed_root: str | None = None) -> dict | None:
+    """What the launchers reported about how this cycle ended, if anything.
+
+    The launcher states this rather than leaving it to be read back out of
+    its own log: an ``end_report`` in the cycle's record, carrying why the
+    cycle ended, when a launcher first saw it end, and per-launcher exit
+    details. Reading it needs no pattern and places nothing by time - the
+    report is inside the record of the cycle it describes.
+
+    ``None`` when the record predates end reports, when no launcher sent one,
+    or when there is no record at all. The writer emits ``"end_report": {}``
+    whether or not reports arrived, so an absent key means a launcher too old
+    to send them and an empty one means none were received; neither can be
+    told apart from the other here, and neither is evidence, so both are
+    ``None`` and the caller falls back to reading the log.
+    """
+
+    job_id = cycle_job_id(log_path)
+    cycle_id = cycle_number(log_path)
+    if job_id is None or cycle_id is None:
+        return None
+    record = _recorded_records(log_path, job_id, allowed_root=allowed_root).get(cycle_id)
+    if record is None:
+        return None
+    report = record[2].get("end_report")
+    if not isinstance(report, dict) or not report:
+        return None
+    return report
 
 
 def cycle_claim(log_path: str, *, allowed_root: str | None = None) -> CycleClaim | None:

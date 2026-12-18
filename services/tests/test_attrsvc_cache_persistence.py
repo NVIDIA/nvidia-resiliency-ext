@@ -53,13 +53,20 @@ class _Backend:
     )
 
     _file_identity = _Real._file_identity
+    _sibling_identity = _Real._sibling_identity
+    # A staticmethod copied into a class body rebinds as an instance method.
+    _sibling_dirs = staticmethod(_Real._sibling_dirs)
     _save_cache = _Real._save_cache
     _load_cache = _Real._load_cache
     _restore_entry = _Real._restore_entry
 
-    def __init__(self, fingerprint="cfg-a"):
+    def __init__(self, fingerprint="cfg-a", reads_beyond_log=False):
         from threading import Lock, RLock
 
+        # What a verdict was allowed to read is stamped alongside the policy
+        # that produced it, so turning the probes on invalidates log-only
+        # results rather than serving them back unchanged.
+        self._reads_beyond_log = reads_beyond_log
         self._lock = RLock()
         self._save_lock = Lock()
         self._entries = {}
@@ -289,3 +296,162 @@ def test_concurrent_saves_leave_readable_json(backend, tmp_path):
     assert payload["schema"] == _CACHE_SCHEMA
     assert len(payload["entries"]) == 40
     assert not list(tmp_path.glob("cache.json.tmp*"))
+
+
+def test_log_only_decisions_are_not_restored_once_the_probes_are_on(tmp_path):
+    """Review on #543: enabling sibling evidence left every saved log-only
+    verdict valid. An unchanged log came back as completed, so the upgrade
+    reached only logs that happened to be new."""
+
+    log = _log(tmp_path)
+    cache = str(tmp_path / "cache.json")
+
+    before = _Backend(reads_beyond_log=False)
+    before._entries[("2201600", 0)] = _completed(log)
+    before._path_index[log] = ("2201600", 0)
+    assert before._save_cache(cache) is True
+
+    # Same policy, same log, only the source mode differs.
+    after = _Backend(reads_beyond_log=True)
+
+    assert after._load_cache(cache) == 0
+    assert after._entries == {}
+
+
+def test_evidence_written_after_the_analysis_invalidates_the_saved_verdict(tmp_path):
+    """Review on #543: an unchanged application log is not enough once the
+    analysis reads more than the log.
+
+    Terminal analysis waits 40 seconds by default, and the record that
+    explains a cycle can be written to a batch output after that. The log it
+    was analysed from never changes again, so without this the service
+    restarts, sees the same log, and restores the diagnosis made without
+    that evidence.
+    """
+
+    experiment = tmp_path / "exp"
+    (experiment / "logs").mkdir(parents=True)
+    slurm_out = experiment / "slurm_out"
+    slurm_out.mkdir()
+    log = str(experiment / "logs" / "run_2201600_date_26-11-22_time_16-00-00_cycle0.log")
+    with open(log, "w", encoding="utf-8") as handle:
+        handle.write("boom\n")
+    (slurm_out / "slurm-2201600_0.out").write_text("  0: training started\n")
+    cache = str(tmp_path / "cache.json")
+
+    before = _Backend(reads_beyond_log=True)
+    before._entries[("2201600", 0)] = _completed(log)
+    before._entries[("2201600", 0)].source_identity = before._file_identity(log)
+    before._path_index[log] = ("2201600", 0)
+    assert before._save_cache(cache) is True
+
+    # The record lands after the verdict was saved. The log is untouched.
+    (slurm_out / "slurm-2201600_0.out").write_text(
+        "  0: training started\n*** JOB 2201600 ON node0001-T01 CANCELLED AT"
+        " 2026-11-22T16:40:00 DUE TO SIGNAL Terminated ***\n"
+    )
+
+    after = _Backend(reads_beyond_log=True)
+
+    assert after._load_cache(cache) == 0
+
+
+def test_another_jobs_output_does_not_discard_this_ones_result(tmp_path):
+    """Review on #543: slurm_out holds every job on the cluster.
+
+    Counting all of it ties this verdict to strangers - another job writing
+    during the analysis keeps the result out of the cache, and one writing
+    afterwards throws it away on restart, costing a re-analysis and the
+    model calls with it.
+    """
+
+    experiment = tmp_path / "exp"
+    (experiment / "logs").mkdir(parents=True)
+    slurm_out = experiment / "slurm_out"
+    slurm_out.mkdir()
+    log = str(experiment / "logs" / "run_2201600_date_26-11-22_time_16-00-00_cycle0.log")
+    with open(log, "w", encoding="utf-8") as handle:
+        handle.write("boom\n")
+    (slurm_out / "slurm-2201600_0.out").write_text("  0: training started\n")
+    cache = str(tmp_path / "cache.json")
+
+    before = _Backend(reads_beyond_log=True)
+    before._entries[("2201600", 0)] = _completed(log)
+    before._entries[("2201600", 0)].source_identity = before._file_identity(log)
+    before._path_index[log] = ("2201600", 0)
+    assert before._save_cache(cache) is True
+
+    # A different job writes into the same directory afterwards.
+    (slurm_out / "slurm-2201999_4.out").write_text("some other job entirely\n")
+
+    after = _Backend(reads_beyond_log=True)
+
+    assert after._load_cache(cache) == 1
+
+
+def test_cycle_metadata_arriving_late_invalidates_the_saved_verdict(tmp_path):
+    """Review on #543: every probe needs the launcher's recorded bounds to
+    decide which cycle owns a record, so a cycle whose metadata had not been
+    written yet finds no evidence at all. The metadata arriving afterwards
+    changes neither the batch outputs nor the launcher logs, so without it
+    the stale "nothing found" is restored unchanged."""
+
+    experiment = tmp_path / "exp"
+    (experiment / "logs").mkdir(parents=True)
+    (experiment / "slurm_out").mkdir()
+    infos = experiment / "nvrx" / "2201600" / "cycle_infos"
+    infos.mkdir(parents=True)
+    log = str(experiment / "logs" / "run_2201600_date_26-11-22_time_16-00-00_cycle0.log")
+    with open(log, "w", encoding="utf-8") as handle:
+        handle.write("boom\n")
+    cache = str(tmp_path / "cache.json")
+
+    before = _Backend(reads_beyond_log=True)
+    before._entries[("2201600", 0)] = _completed(log)
+    before._entries[("2201600", 0)].source_identity = before._file_identity(log)
+    before._path_index[log] = ("2201600", 0)
+    assert before._save_cache(cache) is True
+
+    # The launcher records this cycle's bounds after the analysis finished.
+    (infos / "cycle_info.2201600.0.0").write_text("{}")
+
+    after = _Backend(reads_beyond_log=True)
+
+    assert after._load_cache(cache) == 0
+
+
+def test_a_job_whose_id_contains_this_one_does_not_discard_the_result(tmp_path):
+    """Review on #571: a substring is not this job.
+
+    A shorter id appears inside a longer one, so a plain containment test
+    counts another job's outputs as this job's - files the probes reject by
+    their anchored name rules. That ties the verdict to strangers again,
+    which is the exact failure the filter exists to prevent. The two ids
+    here differ by a trailing digit, which exercises both sides of the
+    boundary at once: the short id sits inside the long one with a digit
+    after it and with digits before it.
+    """
+
+    mine, other = "9999999", "99999999"
+    experiment = tmp_path / "exp"
+    (experiment / "logs").mkdir(parents=True)
+    slurm_out = experiment / "slurm_out"
+    slurm_out.mkdir()
+    log = str(experiment / "logs" / f"run_{mine}_date_26-11-22_time_16-00-00_cycle0.log")
+    with open(log, "w", encoding="utf-8") as handle:
+        handle.write("boom\n")
+    (slurm_out / f"slurm-{mine}_0.out").write_text("  0: training started\n")
+    cache = str(tmp_path / "cache.json")
+
+    before = _Backend(reads_beyond_log=True)
+    before._entries[(mine, 0)] = _completed(log)
+    before._entries[(mine, 0)].source_identity = before._file_identity(log)
+    before._path_index[log] = (mine, 0)
+    assert before._save_cache(cache) is True
+
+    # Another job writes into the same directory afterwards.
+    (slurm_out / f"slurm-{other}_0.out").write_text("another job entirely\n")
+
+    after = _Backend(reads_beyond_log=True)
+
+    assert after._load_cache(cache) == 1
