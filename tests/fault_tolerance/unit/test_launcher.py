@@ -1450,6 +1450,7 @@ def test_non_host_launcher_routes_logs_to_rendezvous_host_and_skips_host_service
     assert "is_host" not in config.rdzv_configs
     assert "attribution_endpoint" not in config.rdzv_configs
     assert config.logs_specs.grpc_server_address == "control.host:50051"
+    assert config.nico_manager is None
 
 
 def test_same_node_external_control_honors_is_host_false(tmp_path):
@@ -1658,6 +1659,7 @@ def _make_launch_agent_config(**overrides):
         max_restarts=1,
         monitor_interval=1,
         logs_specs=SimpleNamespace(root_log_dir="/tmp/logs"),
+        nico_manager=None,
         metrics_cfg={},
         start_method="spawn",
         log_line_prefix_template=None,
@@ -1917,6 +1919,66 @@ def test_launch_agent_success_result_returns_values_and_gracefully_shuts_down():
     assert result == {0: "ok"}
     rdzv_handler.shutdown.assert_called_once_with()
     rdzv_handler.shutdown_due_to_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_nico_shutdown_precedes_worker_shutdown_on_signal(sig):
+    agent = MagicMock()
+    agent._invoke_run.side_effect = launcher.SignalException("shutdown", sigval=sig)
+    order = []
+    agent._nico_manager.request_shutdown.side_effect = lambda: order.append("nico")
+    agent._shutdown.side_effect = lambda *args, **kwargs: order.append("workers")
+    with patch.object(launcher, "telemetry"), pytest.raises(launcher.SignalException):
+        launcher.LocalElasticAgent.run(agent)
+    assert order == ["nico", "workers"]
+    agent._shutdown.assert_called_once_with(sig, timeout=agent._term_timeout)
+
+
+@pytest.mark.parametrize("control_host_agent", [False, True])
+def test_nico_stays_open_during_existing_final_store_wait(control_host_agent):
+    from types import SimpleNamespace
+
+    from torch.distributed.elastic.agent.server.api import RunResult, WorkerState
+
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    rdzv_handler = MagicMock()
+    rdzv_handler._attribution_service = None
+    spec = SimpleNamespace(rdzv_handler=rdzv_handler)
+    agent = MagicMock()
+    agent.run.return_value = RunResult(state=WorkerState.SUCCEEDED, return_values={0: "ok"})
+    agent._rdzv_handler = rdzv_handler
+    logs = _pipe_logs_specs()
+    logs.root_log_dir = "/tmp/logs"
+    manager = MagicMock()
+    config = _make_launch_agent_config(
+        logs_specs=logs, is_control_host_agent=control_host_agent, nico_manager=manager
+    )
+    order = []
+    manager.request_shutdown.side_effect = lambda: order.append("shutdown")
+    logs.cleanup.side_effect = lambda: order.append("cleanup")
+
+    def existing_wait(seconds):
+        assert seconds == 3.0
+        manager.request_shutdown.assert_not_called()
+        order.append("existing_wait")
+
+    with (
+        patch.object(launcher, "_get_addr_and_port", return_value=("host", 29500)),
+        patch.object(launcher, "_is_store_host", return_value=True),
+        patch.object(launcher, "WorkerSpec", return_value=spec),
+        patch.object(launcher.rdzv_registry, "get_rendezvous_handler", return_value=rdzv_handler),
+        patch.object(launcher, "LocalElasticAgent", return_value=agent) as create_agent,
+        patch.object(launcher.metrics, "initialize_metrics"),
+        patch.object(launcher.events, "record"),
+        patch.object(launcher.time, "sleep", side_effect=existing_wait),
+    ):
+        assert launcher.launch_agent(config, "train.py", []) == {0: "ok"}
+
+    expected = ["existing_wait", "shutdown"] + ([] if control_host_agent else ["cleanup"])
+    assert order == expected
+    manager.request_shutdown.assert_called_once_with()
+    assert create_agent.call_args.kwargs["nico_manager"] is manager
 
 
 def test_launch_agent_success_result_shuts_down_when_event_construction_fails():

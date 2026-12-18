@@ -68,7 +68,7 @@ jobs:
           if [[ "${{ matrix.test_type }}" == "straggler" ]]; then
               "$PYTHON" -m pytest -v tests/straggler/unit/
           elif [[ "${{ matrix.test_type }}" == "fault_tolerance" ]]; then
-              "$PYTHON" -m pytest -s -vvv ./tests/fault_tolerance/unit/
+              "$PYTHON" -m pytest -s -vvv ./tests/fault_tolerance/unit/ ./tests/attribution/unit/test_nico*.py
           elif [[ "${{ matrix.test_type }}" == "checkpointing_cpu" ]]; then
               NVRX_REQUIRE_NATIVE_WRITER=1 "$PYTHON" -m pytest -s -vvv ./tests/checkpointing/unit_cpu/
           else
