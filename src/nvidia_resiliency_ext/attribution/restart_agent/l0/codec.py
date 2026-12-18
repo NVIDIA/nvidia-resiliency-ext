@@ -128,7 +128,42 @@ def _bundle(value: Mapping[str, Any]) -> L0Bundle:
         evidence_coverage=dict(value.get("evidence_coverage") or {}),
         selection_summary=dict(value.get("selection_summary") or {}),
         anomalies=dict(value.get("anomalies") or {}),
+        sibling_evidence=tuple(
+            _sibling_evidence_line(item) for item in value.get("sibling_evidence") or ()
+        ),
     )
+
+
+def _sibling_evidence_line(value: Any) -> dict[str, Any]:
+    """One line read from beside the log, restored from a written bundle.
+
+    Written by the encoder and silently dropped by the reader until now, so a
+    replayed bundle analysed without the lines the probe had fetched.
+
+    ``source_line`` stays optional: a statement about a file rather than a
+    line in it, such as how many further matches were not shown, has no line
+    number to restore.
+    """
+
+    payload = _mapping(value, "sibling_evidence")
+    restored: dict[str, Any] = {"text": str(payload["text"])}
+
+    # Rows written before these lines became their own stream carry the
+    # position they were given inside the log and no source at all. The
+    # version is unchanged because what a row *means* is unchanged, so a
+    # reader that rejected them would reject bundles it wrote itself.
+    if payload.get("source") is None:
+        line = payload.get("line")
+        restored["line"] = None if line is None else int(line)
+        return restored
+
+    restored["source"] = str(payload["source"])
+    source_line = payload.get("source_line")
+    restored["source_line"] = None if source_line is None else int(source_line)
+    for key in ("registry_id", "role"):
+        if payload.get(key) is not None:
+            restored[key] = str(payload[key])
+    return restored
 
 
 def _failure(value: Any) -> FailureEvidence:

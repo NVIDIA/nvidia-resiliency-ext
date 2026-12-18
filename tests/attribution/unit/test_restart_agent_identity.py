@@ -6,6 +6,7 @@
 import pytest
 
 from nvidia_resiliency_ext.attribution.restart_agent.identity import (
+    fingerprint_for,
     normalize_token,
     normalized_pattern,
 )
@@ -44,3 +45,28 @@ def test_normalized_pattern_retains_stable_words_and_replaces_free_numbers():
     text = "RuntimeError code 17 on tensor shard 23"
 
     assert normalized_pattern(text) == "runtimeerror_code_n_on_tensor_shard_n"
+
+
+def test_the_number_of_oom_kills_is_not_part_of_the_identity():
+    """Consecutive cycles of one host OOM report different kill counts.
+
+    Measured on one job: 153, then 155, then 154. Keeping the count makes
+    each cycle a new root, so a retry budget that matches on root never
+    reaches its ceiling and the restart loop runs forever.
+    """
+
+    counts = (153, 155, 154)
+    fingerprints = {
+        fingerprint_for("linux_oom_kill_confirmation", [f"Detected {n} oom_kill events"])
+        for n in counts
+    }
+
+    assert fingerprints == {"linux_oom_kill_confirmation:detected_oom_kill_events"}
+
+
+def test_dropping_the_count_still_separates_host_oom_from_other_failures():
+    host_oom = fingerprint_for("linux_oom_kill_confirmation", ["Detected 153 oom_kill events"])
+    cuda_oom = fingerprint_for("cuda_oom", ["torch.OutOfMemoryError: CUDA out of memory"])
+
+    assert host_oom != cuda_oom
+    assert host_oom is not None and "oom_kill_events" in host_oom
