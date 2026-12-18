@@ -319,6 +319,8 @@ class GrpcWriterThread(threading.Thread):
         # Convert node_id to string for protobuf (allows int ranks or string UUIDs)
         self.node_id = str(node_id)
         self.logger = logger
+        self.nico_to_writer_queue = None
+        self._app_since_nico = 0
         self.shutdown_requested = False
         # Last known server readiness, not an acknowledgement of log delivery.
         self.forwarding_ready = threading.Event()
@@ -485,6 +487,21 @@ class GrpcWriterThread(threading.Thread):
 
         self.logger.debug(f"gRPC writer thread exiting (node_id={self.node_id})")
 
+    def _next_log(self):
+        nico = self.nico_to_writer_queue
+        if nico is not None and not self.shutdown_requested:
+            # Prefer app/launcher chunks; allow one NICO chunk per 64 busy chunks.
+            if self._app_since_nico >= 64 or self.write_queue.empty():
+                self._app_since_nico = 0
+                try:
+                    return nico.get_nowait()
+                except queue.Empty:
+                    pass
+            item = self.write_queue.get(timeout=_WRITE_QUEUE_GET_TIMEOUT_SEC)
+            self._app_since_nico += 1
+            return item
+        return self.write_queue.get(timeout=_WRITE_QUEUE_GET_TIMEOUT_SEC)
+
     def _stream_logs(self, channel: 'grpc.Channel'):
         """
         Stream logs to server using provided gRPC channel.
@@ -520,7 +537,7 @@ class GrpcWriterThread(threading.Thread):
                             self._records_handed_over.notify_all()
                     continue
                 try:
-                    log_file_path, data = self.write_queue.get(timeout=_WRITE_QUEUE_GET_TIMEOUT_SEC)
+                    log_file_path, data = self._next_log()
                     _empty_poll_count = 0
 
                     # Encode string to bytes (done once here, not in reader thread)
@@ -1236,6 +1253,10 @@ class MultiplexingReaderThread(threading.Thread):
                         "shutdown. Connection may be aborted."
                     )
 
+    def make_nico_writer(self):
+        writer = self._writer_thread
+        return _NicoLogWriter(writer if isinstance(writer, GrpcWriterThread) else None)
+
     def put_record(self, record: 'data_records_aggregation_pb2.DataRecord') -> bool:
         """Queue `record` on the gRPC data record stream (GrpcWriterThread.put_record). Returns
         False, with nothing queued, when logs are written locally rather than over gRPC."""
@@ -1362,6 +1383,57 @@ class MultiplexingReaderThread(threading.Thread):
         time.sleep(0.15)
 
         self._shutdown_requested = True
+
+
+class _NicoLogWriter:
+    """Private NICO-to-writer queue, consumed by the app stream or a standalone file thread."""
+
+    def __init__(self, shared_writer=None):
+        # 32 packets at most 8 KiB each: 256 KiB of queued payload.
+        self.nico_to_writer_queue = queue.Queue(maxsize=32)
+        self.closed = False
+        self.writer = shared_writer
+        if shared_writer is not None:
+            shared_writer.nico_to_writer_queue = self.nico_to_writer_queue
+        else:
+            self.writer = threading.Thread(
+                target=self._write_local, name="NicoLogWriter", daemon=True
+            )
+            self.writer.start()
+
+    def publish(self, path, data, *, can_wait=None):
+        if self.closed or len(data.encode("utf-8")) > 8192:
+            return False
+        while True:
+            try:
+                self.nico_to_writer_queue.put_nowait((path, data))
+                return True
+            except queue.Full:
+                if can_wait is None or not can_wait():
+                    return False
+                # Only the receiver waits. Recheck cycle and shutdown before retrying.
+                time.sleep(0.1)
+                if self.closed or not can_wait():
+                    return False
+
+    def _write_local(self):
+        # Local-file mode is standalone only. A stalled open/write holds only this daemon.
+        while not self.closed or not self.nico_to_writer_queue.empty():
+            try:
+                path, data = self.nico_to_writer_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                with open(path, "a", encoding="utf-8") as output:
+                    output.write(data)
+            except OSError:
+                pass
+
+    def close(self):
+        self.closed = True
+        if not isinstance(self.writer, GrpcWriterThread):
+            self.writer.join(timeout=0.5)
 
 
 class PipeBasedLogsSpecs(LogsSpecs):
@@ -1680,6 +1752,10 @@ class PipeBasedLogsSpecs(LogsSpecs):
         base_without_ext = os.path.splitext(self._base_log_file)[0]
         ext = os.path.splitext(self._base_log_file)[1] or ".log"
         return f"{base_without_ext}_cycle{cycle_index}{ext}"
+
+    def make_nico_writer(self):
+        """Share the existing log transport without owning the collector."""
+        return self._reader_thread.make_nico_writer()
 
     def cleanup(self):
         """

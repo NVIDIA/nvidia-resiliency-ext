@@ -114,6 +114,7 @@ from nvidia_resiliency_ext.fault_tolerance.data import (
     UpdateConfigMsg,
 )
 from nvidia_resiliency_ext.fault_tolerance.launcher_error_reporting import launcher_error_reporter
+from nvidia_resiliency_ext.fault_tolerance.nico_manager import NicoManager
 from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import PipeBasedLogsSpecs
 from nvidia_resiliency_ext.fault_tolerance.progress_tracker import TrainingProgressTracker
 from nvidia_resiliency_ext.fault_tolerance.rank_monitor_server import RankMonitorServer
@@ -491,6 +492,7 @@ class LocalElasticAgent(SimpleElasticAgent):
         is_store_host: bool = False,
         rank_monitors: Optional[Dict[int, RankMonitorState]] = None,
         cycle_info_publisher: Optional[CycleInfoPublisher] = None,
+        nico_manager: Optional[NicoManager] = None,
     ):
         super().__init__(spec, exit_barrier_timeout)
         self._start_method = start_method
@@ -500,6 +502,7 @@ class LocalElasticAgent(SimpleElasticAgent):
         self._log_line_prefix_template = log_line_prefix_template
         self._worker_watchdog: Optional[timer.FileTimerServer] = None
         self._logs_specs = logs_specs
+        self._nico_manager = nico_manager
         self._term_timeout = term_timeout
         self._workers_stop_timeout = workers_stop_timeout
         self._is_store_host = is_store_host
@@ -704,6 +707,8 @@ class LocalElasticAgent(SimpleElasticAgent):
             raise
         except SignalException as e:
             logger.warning("Received %s death signal, shutting down workers, timeout %s sec.", e.sigval, self._term_timeout)
+            if self._nico_manager is not None:
+                self._nico_manager.request_shutdown()
             self._shutdown(e.sigval, timeout=self._term_timeout)
             shutdown_called = True
             raise
@@ -1641,6 +1646,11 @@ class LocalElasticAgent(SimpleElasticAgent):
             entrypoint_to_use = "numactl"
             args_to_use = wrapped_args
 
+        if self._nico_manager is not None:
+            self._nico_manager.start_cycle(
+                restart_count, _cycle_info_job_id_from_env(), _cycle_info_attempt_index_from_env()
+            )
+
         self._pcontext = start_processes(
             name=spec.role,
             entrypoint=entrypoint_to_use,
@@ -1994,6 +2004,7 @@ class LaunchConfig:
     # gRPC log server this launcher sends its logs to; it also takes the cycle records.
     log_server_address: Optional[str] = None
     is_control_host_agent: bool = False
+    nico_manager: Optional[NicoManager] = None
 
     def __post_init__(self):
         default_rendezvous_timeouts(self.rdzv_configs, legacy_timeout=self.rdzv_timeout)
@@ -2206,6 +2217,7 @@ def launch_agent(
         is_store_host=is_store_host,
         rank_monitors=config.rank_monitors,  # Pass pre-created rank monitors
         cycle_info_publisher=cycle_info_publisher,
+        nico_manager=config.nico_manager,
     )
 
     # Set agent reference in rendezvous handler for callbacks
@@ -2331,9 +2343,16 @@ def launch_agent(
         with contextlib.suppress(Exception):
             os.unlink(FT_LAUNCHER_IPC_SOCKET)
 
-        # The supervised node-agent keeps its reader alive for main()'s final
-        # outcome log. main() drains it before the supervisor stops aggregation.
-        # Other launch paths retain their existing cleanup ownership.
+        _cleanup_launcher_logging(config)
+
+
+def _cleanup_launcher_logging(config: LaunchConfig) -> None:
+    """Request collector shutdown before releasing the shared writer."""
+    try:
+        if config.nico_manager is not None:
+            config.nico_manager.request_shutdown()
+    finally:
+        # The supervised node-agent keeps its reader for main()'s final outcome log.
         if isinstance(config.logs_specs, PipeBasedLogsSpecs) and not getattr(
             config, "is_control_host_agent", False
         ):
@@ -2850,6 +2869,11 @@ def get_args_parser() -> ArgumentParser:
         parser,
         action=env,
         enable_default=None,
+    )
+    parser.add_argument(
+        "--ft-enable-node-collector", action=env, type=str_to_bool, default=False,
+        help="Enable the NVRx Node Collector (/dev/kmsg) and write to <nvrx-prefix>_collector_cycleN.log. "
+        "Polls every 2 seconds. Default off. Requires --ft-nvrx-logfile; uses its directory for collector logs.",
     )
 
     parser.add_argument(
@@ -3440,6 +3464,11 @@ def _validate_slurm_single_launcher_per_node() -> None:
 def _validate_args(args: Any) -> None:
     """Centralized validation of CLI args (cross-flag consistency). Raises ValueError if invalid."""
     _validate_launch_mode(args)
+    if getattr(args, "ft_enable_node_collector", False):
+        if not getattr(args, "ft_nvrx_logfile", None):
+            raise ValueError("--ft-enable-node-collector requires --ft-nvrx-logfile")
+        if getattr(args, "ft_enable_log_server", None) is False and not getattr(args, "standalone", False):
+            raise ValueError("Node collector requires gRPC logging or --standalone")
     for option in ("ft_nvrx_logfile", "ft_per_cycle_applog_prefix"):
         path = getattr(args, option, None)
         if path and not os.path.isabs(path):
@@ -3776,6 +3805,11 @@ def config_from_args(args, launcher_pipe_read_fd=None, launcher_log_file=None) -
         rank_monitors=rank_monitors,  # Pass pre-created rank monitors
         log_server_address=grpc_server_address,
         is_control_host_agent=getattr(args, "_is_control_host_agent", False),
+        nico_manager=(
+            NicoManager(args.ft_nvrx_logfile, logs_specs.make_nico_writer)
+            if getattr(args, "ft_enable_node_collector", False)
+            else None
+        ),
     )
 
     with_python = not args.no_python
