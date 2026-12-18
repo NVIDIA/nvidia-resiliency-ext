@@ -11,7 +11,7 @@ from collections import OrderedDict, defaultdict, deque
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator, Mapping, Sequence, overload
+from typing import Any, Iterable, Iterator, Mapping, Sequence, overload
 
 from ..identity import (
     build_affected_entity,
@@ -70,6 +70,7 @@ from .registry import (
     signature_for,
 )
 from .retry_lifecycle import classify_retry_lifecycle, retry_lifecycle_blocks_primary
+from .sibling_stream import SourceLine, classify_sibling_lines
 
 _MEGATRON_ITERATION_RE = re.compile(
     r"^\s*(?:(?P<rank_prefix>\d+):\s*)?"
@@ -879,6 +880,7 @@ def build_l0_bundle(
         log_path,
         byte_size=snapshot.byte_size,
         observations=observations,
+        sibling_lines=getattr(snapshot, "sibling_lines", ()),
     )
 
 
@@ -887,25 +889,74 @@ def build_l0_bundle_from_observations(
     *,
     byte_size: int,
     observations: L0ObservationAccumulator,
+    sibling_lines: tuple[SourceLine, ...] = (),
 ) -> L0Bundle:
     """Reduce append-only observations without rescanning the raw log."""
 
     observations._begin_reduction()
     try:
-        detected = _detect_evidence(observations)
+        sibling_evidence = classify_sibling_lines(sibling_lines)
+        detected = _detect_evidence(observations, sibling_evidence)
         contextual = _contextualize_evidence(observations, detected)
-        return _assemble_bundle(
+        bundle = _assemble_bundle(
             str(log_path),
             byte_size,
             observations,
             detected,
             contextual,
         )
+        return _with_sibling_evidence(bundle, sibling_lines)
     finally:
         observations._end_reduction()
 
 
-def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:
+def _with_sibling_evidence(bundle: L0Bundle, sibling_lines: tuple[SourceLine, ...]) -> L0Bundle:
+    """Record what was read beside the log, for the model and for a replay.
+
+    The evidence itself joined the collections during detection, where it
+    could still compete. This only writes down what each line was and where it
+    really came from.
+    """
+
+    return replace(bundle, sibling_evidence=_sibling_evidence(sibling_lines))
+
+
+def _sibling_evidence(
+    sibling_lines: tuple[SourceLine, ...],
+) -> tuple[Mapping[str, Any], ...]:
+    """What a probe read beside the log, and what the registry made of it.
+
+    Each row keeps the file and the line number it really has, so a citation
+    can be looked up. The classification is the registry's, exactly as it is
+    for the log's own lines; a probe decides what to read, never what it
+    means.
+    """
+
+    if not sibling_lines:
+        return ()
+    classified = {
+        (evidence.source, evidence.source_line): evidence
+        for evidence in classify_sibling_lines(sibling_lines)
+    }
+    rows: list[Mapping[str, Any]] = []
+    for line in sibling_lines:
+        evidence = classified.get((line.source, line.source_line))
+        row: dict[str, Any] = {
+            "source": line.source,
+            "source_line": line.source_line,
+            "text": line.text,
+        }
+        if evidence is not None:
+            row["registry_id"] = evidence.registry_id
+            row["role"] = evidence.role
+        rows.append(row)
+    return tuple(rows)
+
+
+def _detect_evidence(
+    lines: Sequence[LogLine],
+    sibling_evidence: tuple[FailureEvidence, ...] = (),
+) -> _DetectedEvidence:
     path_access_facts, path_namespace_summary = _collect_path_access_facts(lines)
     progress, deterministic_occurrence_seeds = _collect_progress(lines)
     terminal_lines = (
@@ -935,6 +986,21 @@ def _detect_evidence(lines: Sequence[LogLine]) -> _DetectedEvidence:
         _enrich_registry_observation(lines, observation)
         for observation in _sample_registry_observations(cause_confirmation_observations)
     )
+    # Where the two streams meet, and it has to be here rather than on the
+    # finished bundle: everything below selects from these, and evidence
+    # merged afterwards is evidence that never competed. A scheduler's record
+    # of the kill joins the log's own matches, and a confirmation is filed as
+    # a match as well, exactly as one read from the log would be.
+    if sibling_evidence:
+        registry_matches = (*registry_matches, *sibling_evidence)
+        cause_confirmations = (
+            *cause_confirmations,
+            *(
+                item
+                for item in sibling_evidence
+                if item.role == RegistryRole.CAUSE_CONFIRMATION.value
+            ),
+        )
     diagnostic_occurrence_seeds = _collect_diagnostic_occurrence_seeds(lines)
     rdma_port_lifecycle_events = _collect_rdma_port_lifecycle_events(lines)
     rdma_port_lifecycle_seeds = _rdma_port_lifecycle_occurrence_seeds(rdma_port_lifecycle_events)
@@ -2497,9 +2563,13 @@ def _failure_evidence_order_key(
 ) -> tuple[bool, int, bool, str, str, str, str]:
     """Return a stable source-order key for otherwise equivalent evidence."""
 
+    # A line in this log orders by that line; evidence from another file
+    # orders by where its own clock puts it. Only evidence that can be placed
+    # by neither sorts last.
+    placed = match.line if match.line is not None else match.order_line
     return (
-        match.line is None,
-        match.line if match.line is not None else 0,
+        placed is None,
+        placed if placed is not None else 0,
         match.registry_id == _GENERIC_OBSERVED_REGISTRY_ID,
         match.registry_id or "",
         match.failure_class,
@@ -2607,10 +2677,30 @@ def _canonicalize_episode_primary(
     lines: Sequence[LogLine],
     progress: ProgressFacts,
 ) -> FailureEvidence | None:
+    # Where a primary read from beside this log falls in its ordering, for
+    # the comparison below. ``None`` for the log's own evidence, which an
+    # episode may still rename: consolidating an earlier line of an episode
+    # into that episode's identity is what this is for.
+    sourced_order = (
+        primary.order_line
+        if primary is not None and primary.line is None and primary.source is not None
+        else None
+    )
     for episode in _ordered_primary_episodes(episodes):
         terminal_line = episode.terminal_exception_line
         identity_line = episode.identity_anchor_line or terminal_line
         if terminal_line is None:
+            continue
+        # An episode names what the run ended with, and may rename the log's
+        # own earlier lines into that identity. It must not rename a record
+        # from another file that precedes it: the scheduler's kill comes
+        # before the teardown the log then wrote, and is its cause. Taking
+        # the episode's terminal exception there would report the consequence
+        # and drop the cause, which is the case this evidence settles.
+        # <=, not <: order_position returns the line a record falls
+        # *before*, so a kill that lands on the exception's own line
+        # still precedes it.
+        if sourced_order is not None and sourced_order <= terminal_line:
             continue
         if (
             _BARE_PROCESS_KILLED_RE.search(episode.terminal_exception_quote or "")
@@ -3837,15 +3927,20 @@ def _attach_cause_confirmations(
 
     assigned: dict[int, list[FailureEvidence]] = defaultdict(list)
     for confirmation in sorted(confirmations, key=_failure_evidence_order_key):
-        if confirmation.line is None:
+        # Where this sits in the log's ordering: its own line, or for a record
+        # read from beside the log, the position its clock puts it at.
+        # Skipping the latter is how a bare "Killed" in the log loses the
+        # scheduler's count of oom_kill events that explains it - which is one
+        # of the two surfaces host OOM is recognised by.
+        position = confirmation.line if confirmation.line is not None else confirmation.order_line
+        if position is None:
             continue
         eligible = [
             (index, episode)
             for index, episode in enumerate(episodes)
-            if episode.start_line <= confirmation.line
+            if episode.start_line <= position
             and (
-                episode.first_progress_after is None
-                or episode.first_progress_after.line > confirmation.line
+                episode.first_progress_after is None or episode.first_progress_after.line > position
             )
         ]
         if not eligible:
@@ -3857,7 +3952,7 @@ def _attach_cause_confirmations(
             or _UNHANDLED_CUDA_ERROR_RE.search(item[1].terminal_exception_quote or "")
             or (
                 item[1].first_process_termination_line is not None
-                and item[1].first_process_termination_line <= confirmation.line
+                and item[1].first_process_termination_line <= position
             )
         ]
         if not termination_episodes:
@@ -3871,17 +3966,29 @@ def _attach_cause_confirmations(
         if not sampled:
             result.append(episode)
             continue
+        # Only the confirmations that are in this log can extend its span,
+        # pull in a context window or anchor an identity. One read from
+        # beside it has no line here, and the position used to reach this
+        # episode is an ordering, not a place in the text: resolving an
+        # identity through it would read whatever the run happened to write
+        # there.
         confirmation_lines = tuple(item.line for item in sampled if item.line is not None)
         context_ids = list(episode.context_window_ids)
         for line_no in confirmation_lines:
             for window_id in _context_window_ids_for_line(context_windows, line_no):
                 if window_id not in context_ids:
                     context_ids.append(window_id)
-        promote_confirmation = _episode_identity_is_cause_unknown(lines, episode)
+        promote_confirmation = bool(confirmation_lines) and _episode_identity_is_cause_unknown(
+            lines, episode
+        )
         result.append(
             replace(
                 episode,
-                end_line=max(episode.end_line, *confirmation_lines),
+                end_line=(
+                    max(episode.end_line, *confirmation_lines)
+                    if confirmation_lines
+                    else episode.end_line
+                ),
                 identity_anchor_line=(
                     confirmation_lines[0] if promote_confirmation else episode.identity_anchor_line
                 ),

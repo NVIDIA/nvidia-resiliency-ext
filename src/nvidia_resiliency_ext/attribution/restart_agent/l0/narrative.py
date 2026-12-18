@@ -219,12 +219,50 @@ def build_failure_narrative(
     else:
         status = "not_available"
         identity_kind = "none"
+    sibling = _sibling_evidence_event(bundle)
+    if sibling is not None:
+        # First, because the prompt tells the model to read the narrative
+        # before anything else, and because these lines exist precisely for
+        # the cases where the log's own surfaces are misleading.
+        events = [sibling, *events]
     return {
         "status": status,
         "identity_kind": identity_kind,
         "events": events,
         "known_unknowns": known_unknowns,
     }
+
+
+def _sibling_evidence_event(bundle: L0Bundle) -> dict[str, Any] | None:
+    """Announce lines read from beside the log, before anything from in it.
+
+    Buried at the end of the evidence bundle these went unread: they land
+    after a quarter of a million characters of context windows, by which
+    point the reading has been set by the log's own surfaces - which in these
+    cases are the ones that mislead.
+    """
+
+    found = bundle.sibling_evidence
+    if not found:
+        return None
+    # A bundle written before these became their own stream names no file.
+    sources = sorted({str(item.get("source")) for item in found if item.get("source")})
+    named = ", ".join(sources) if sources else "files beside this log"
+    return _event(
+        "sibling_evidence_read",
+        # No line: these are not positions in this log, and saying otherwise
+        # is what carrying them inside it used to imply.
+        None,
+        (
+            f"{len(found)} line(s) read from {named} - written beside this log by the"
+            " scheduler or the launcher - are in evidence_bundle.sibling_evidence."
+            " Each carries the file and line number it has in that file, not a"
+            " position in this log. They are present because a process the kernel"
+            " or the scheduler killed writes nothing, so what this log does end with"
+            " is the teardown that followed."
+        ),
+        occurrence_count=len(found),
+    )
 
 
 def build_decision_evidence_view(decision_evidence: DecisionEvidence) -> dict[str, Any]:

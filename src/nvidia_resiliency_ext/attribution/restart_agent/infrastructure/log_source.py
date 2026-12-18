@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import RLock
 from typing import BinaryIO, Callable, Iterator, Protocol, Sequence
 
+from ..l0.sibling_stream import SourceLine
 from ..models import LogLine
 
 DEFAULT_LOG_READ_CHUNK_BYTES = 1024 * 1024
@@ -485,12 +486,18 @@ class LogSnapshot:
         source_boundary: SourceBoundary | None = None,
         encoding: str = "utf-8",
         read_mode: str = "provided_snapshot",
+        sibling_lines: Sequence["SourceLine"] = (),
     ) -> None:
         self.path = path
         self.byte_size = byte_size
         self.source_boundary = source_boundary
         self.encoding = encoding
         self.read_mode = read_mode
+        #: Lines read from files beside the log, each keeping the number it
+        #: has in the file it came from. They are carried alongside the
+        #: source rather than mixed into it, so a citation stays a real
+        #: position in a real file.
+        self.sibling_lines: tuple["SourceLine", ...] = tuple(sibling_lines)
         self._line_store: _LineStore = InMemoryLineStore(lines)
 
     @classmethod
@@ -503,6 +510,7 @@ class LogSnapshot:
         source_boundary: SourceBoundary | None = None,
         encoding: str = "utf-8",
         read_mode: str = "provided_snapshot",
+        sibling_lines: Sequence["SourceLine"] = (),
     ) -> "LogSnapshot":
         snapshot = cls.__new__(cls)
         snapshot.path = path
@@ -510,6 +518,7 @@ class LogSnapshot:
         snapshot.source_boundary = source_boundary
         snapshot.encoding = encoding
         snapshot.read_mode = read_mode
+        snapshot.sibling_lines = tuple(sibling_lines)
         snapshot._line_store = line_store
         return snapshot
 
@@ -525,6 +534,12 @@ class LogSnapshot:
             chunk_bytes=chunk_bytes,
             read_mode=read_mode,
         ).snapshot(log_path)
+
+    @property
+    def line_store(self) -> _LineStore:
+        """The backing store, for a caller composing a wider view over it."""
+
+        return self._line_store
 
     @property
     def line_count(self) -> int:

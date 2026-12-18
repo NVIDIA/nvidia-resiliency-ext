@@ -76,7 +76,7 @@ def test_public_progressive_terminal_and_get_lifecycle(tmp_path, monkeypatch, ca
     runtime = _Runtime()
     monkeypatch.setattr(
         "nvidia_resiliency_ext.services.attrsvc.service.build_restart_agent_runtime",
-        lambda config: runtime,
+        lambda config, **kwargs: runtime,
     )
     cfg = Settings(
         ALLOWED_ROOT=str(tmp_path),
@@ -134,7 +134,7 @@ def test_public_submit_rejects_boolean_cycle_id(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY_FILE", str(key_file))
     monkeypatch.setattr(
         "nvidia_resiliency_ext.services.attrsvc.service.build_restart_agent_runtime",
-        lambda config: _Runtime(),
+        lambda config, **kwargs: _Runtime(),
     )
     cfg = Settings(
         ALLOWED_ROOT=str(tmp_path),

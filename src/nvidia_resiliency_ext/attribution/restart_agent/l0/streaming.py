@@ -410,6 +410,7 @@ def finalize_log_snapshot(
             source_log.path,
             byte_size=source_log.byte_size,
             observations=observations,
+            sibling_lines=getattr(source_log, "sibling_lines", ()),
         )
     else:
         _validate_replayed_bundle(source_log, l0_bundle)

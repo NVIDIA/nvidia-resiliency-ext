@@ -19,6 +19,7 @@ from .attempt_records import (
 )
 from .config import RestartAgentConfig, build_log_source_factory, build_model_routes
 from .execution import AnalysisRun, CollectAllAnalysisRun, L0Artifacts
+from .infrastructure.log_source import LogSource
 from .l0.streaming import FinalizedL0A
 from .l1 import DEFAULT_ANALYSIS_TIMEOUT_SECONDS, LlmEvidenceExtractor, ModelRoute
 from .models import (
@@ -528,8 +529,14 @@ def build_restart_agent_runtime(
     config: RestartAgentConfig,
     *,
     attempt_record_store: AttemptRecordStore | None = None,
+    log_source_factory: Callable[[str], LogSource] | None = None,
 ) -> RestartAgentRuntime:
-    """Composition root for validated config, provider routes, and runtime state."""
+    """Composition root for validated config, provider routes, and runtime state.
+
+    ``log_source_factory`` lets a caller widen what one analysis reads - for
+    instance to include evidence written beside the log - without changing
+    how that evidence is then judged. The default reads the log alone.
+    """
 
     store = attempt_record_store
     if store is None:
@@ -542,7 +549,7 @@ def build_restart_agent_runtime(
             else NullAttemptRecordStore()
         )
     analyzer = RestartAgent(
-        log_source_factory=build_log_source_factory(config),
+        log_source_factory=log_source_factory or build_log_source_factory(config),
         retry_policy=config.retry_policy,
         policy_contexts=config.policy_contexts,
     )
