@@ -129,6 +129,17 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        registry_id="rdma_memory_registration_failed",
+        pattern=re.compile(
+            # Bounded, like every other gap here: the verb sits a few words
+            # from the call, and an unbounded gap would let any later mention
+            # of memory on a long line answer for it.
+            r"\bibv_reg_mr\w*\b.{0,80}?(?:Cannot allocate memory|\bENOMEM\b)",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="peer_gpu_memory_access_failure",
         pattern=re.compile(
             r"invalid access of peer GPU memory(?:\s+over\s+NVLink)?",
@@ -376,6 +387,11 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
 
 _REGISTRY_TRIGGER_TERMS = (
     "error",
+    # Every form of the registration failure names the call, and some name
+    # nothing else this list already carries. The global filter runs before
+    # any row is consulted, so a line without the usual NCCL wording would
+    # otherwise be dropped before the row that recognises it is reached.
+    "ibv_reg",
     "no space left",
     "disk quota",
     # Production lines carry an "ERROR:" prefix and would pass on "error"
@@ -439,6 +455,7 @@ _NONFINITE_TRIGGER_RE = re.compile(
 _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "gpu_hardware_fault": ("xid", "ecc", "gpu", "nvlink", "pcie", "thermal"),
     "peer_gpu_memory_access_failure": ("peer gpu",),
+    "rdma_memory_registration_failed": ("ibv_reg", "reg_mr"),
     "infra_policy_event": ("slurm", "preempt", "node fail", "node_fail"),
     "time_limit": ("time limit", "wall-time", "walltime", "wall time"),
     "user_cancelled": ("scancel", "cancelled by user", "user "),
