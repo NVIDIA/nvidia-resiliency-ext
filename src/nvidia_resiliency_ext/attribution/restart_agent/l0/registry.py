@@ -168,6 +168,30 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # slurmstepd's own marker for a step that was stopped rather than one
+        # that ended. Category 1 names it, but nothing matched it, because the
+        # marker says neither "scancel" nor "user" - it says who was told to
+        # stop and when. It is a root candidate because on a cancelled run
+        # nothing else is: the application log holds only whichever thread was
+        # mid-handoff when the ranks went away.
+        registry_id="scheduler_cancellation_marker",
+        pattern=re.compile(
+            # slurm closes a step with the same marker however it ended, so
+            # the reason is what separates a stop from outside from a step
+            # torn down because something in it failed. "TASK FAILURE" is
+            # that teardown - the fault is in the log and ordinary analysis
+            # has it - and "NODE FAILURE" is category 2. Matching either as
+            # a cancellation reports an outside stop that never happened.
+            # The probe already refuses them; this row is reached directly
+            # when the marker is in the application log, which is why the
+            # refusal has to live here too.
+            r"\*\*\* (?:JOB|STEP) \S+ ON \S+ CANCELLED AT \S+"
+            r"(?!.*DUE TO (?:TASK|NODE) FAILURE).*\*\*\*",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
         registry_id="user_cancelled",
         pattern=re.compile(r"\bscancel\b|\bcancelled by user\b|\buser .*cancel", re.I),
         role=RegistryRole.ROOT_CANDIDATE.value,
@@ -428,6 +452,7 @@ _REGISTRY_TRIGGER_TERMS = (
     "walltime",
     "scancel",
     "cancelled by user",
+    "cancelled at",
     "no such file",
     "permission denied",
     "invalid ",
@@ -497,6 +522,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
         "core dumped",
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
+    "scheduler_cancellation_marker": ("cancelled at",),
     "host_oom_task_killed": ("out of memory",),
     "allocator_budget_exhausted": ("budget exceeded", "budget exhausted"),
     "storage_capacity_exhausted": ("no space left", "disk quota exceeded"),

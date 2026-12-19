@@ -321,7 +321,9 @@ def test_many_killed_tasks_are_capped_and_the_remainder_reported(experiment):
     # reads as a run where _MAX_LINES were. It is a statement about the file
     # rather than a line in it, so it carries no source line.
     carried = collect(cycle, (lambda path: host_oom.probe(path, allowed_root=str(base)),))
-    remainder = [line for line in carried if line.source_line is None]
+    # Two statements about the source rather than lines in it: the heading
+    # saying what the probe found, and this count.
+    remainder = [line for line in carried if line.source_line is None and "further" in line.text]
     assert len(remainder) == 1
     assert f"{found.omitted} further matching lines not shown" in remainder[0].text
 
@@ -379,7 +381,10 @@ def test_the_snapshot_carries_the_evidence_beside_the_log_not_inside_it(experime
     assert any("Out Of Memory" in line.text for line in found)
     assert {line.source for line in found} == {f"slurm_out/slurm-{JOB}_58.out"}
     # Real positions in that file, which a reader can look up.
-    assert all(line.source_line is not None for line in found)
+    # The heading describes the source rather than sitting in it; everything
+    # it introduces has a real position a reader can look up.
+    assert sum(1 for line in found if line.source_line is None) == 1
+    assert all(line.source_line is not None for line in found if not line.text.startswith("---"))
     # The byte size still describes the file on disk.
     assert snapshot.byte_size == os.path.getsize(cycle)
 
@@ -588,12 +593,13 @@ def test_the_evidence_reaches_the_model_whole_and_says_where_it_came_from(experi
         (lambda path: host_oom.probe(path, allowed_root=str(base)),),
     )
     snapshot = factory(cycle).snapshot()
-    assert len(snapshot.sibling_lines) == 2
+    assert len(snapshot.sibling_lines) == 3  # the heading, then the two records
 
     finalized = finalize_log_snapshot(snapshot)
     found = finalized.bundle.sibling_evidence
-    assert [item["source"] for item in found] == [f"slurm_out/slurm-{JOB}_58.out"] * 2
-    assert all(isinstance(item["source_line"], int) for item in found)
+    # The heading and the two records it introduces, all from one file.
+    assert [item["source"] for item in found] == [f"slurm_out/slurm-{JOB}_58.out"] * 3
+    assert [isinstance(item["source_line"], int) for item in found] == [False, True, True]
     # No position in the log under analysis is claimed for any of them.
     assert all("line" not in item for item in found)
 
@@ -761,8 +767,9 @@ def test_a_saved_bundle_replays_against_the_log_alone(experiment):
     )
     assert finalized.source_log.line_count == bundle.line_count
     # And the evidence is still there, keyed to the file it is really in.
-    assert [item["source"] for item in bundle.sibling_evidence] == ["slurm_out/slurm-1_0.out"]
-    assert [item["source_line"] for item in bundle.sibling_evidence] == [34]
+    assert {item["source"] for item in bundle.sibling_evidence} == {"slurm_out/slurm-1_0.out"}
+    # None for the heading, which is about the file rather than in it.
+    assert [item["source_line"] for item in bundle.sibling_evidence] == [None, 34]
 
 
 # --- what a record from another file still has to carry -------------------

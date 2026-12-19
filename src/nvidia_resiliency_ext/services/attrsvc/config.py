@@ -205,6 +205,17 @@ class Settings(BaseSettings):
         default=0.25,
         description="Log size/mtime polling interval during the bounded terminal drain wait.",
     )
+    CLUSTER_TIMEZONE: str = Field(
+        default="UTC",
+        description=(
+            "The timezone the cluster's schedulers write unlabelled timestamps in. "
+            "slurm's cancellation marker states a time but no offset, so reading it "
+            "in the service's own zone shifts it by hours whenever the two differ - "
+            "which drops the cancellation or files it against a neighbouring cycle. "
+            "Stated here rather than guessed. An unknown name leaves such markers "
+            "unplaced rather than placed wrongly."
+        ),
+    )
     SIBLING_EVIDENCE_ENABLED: bool = Field(
         default=False,
         description=(

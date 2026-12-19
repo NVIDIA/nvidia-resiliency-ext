@@ -282,6 +282,12 @@ class AttemptFailureFacts:
     observation_fingerprint: str | None = None
     observation_fingerprint_source: str | None = None
     primary_line: int | None = None
+    #: Where the primary is when it is not in this log: the file beside it,
+    #: and the line inside that file. A record the scheduler wrote has no
+    #: line in the application log and never will, so identity has to be able
+    #: to say where it is rather than refuse it for not being here.
+    primary_source: str | None = None
+    primary_source_line: int | None = None
     selected_observation_line: int | None = None
     selected_observation_causal_role: str | None = None
     identity_anchor_line: int | None = None
@@ -301,8 +307,12 @@ class AttemptFailureFacts:
         if self.identity_kind not in valid_identity_kinds:
             raise ValueError(f"invalid history identity kind: {self.identity_kind}")
         if self.identity_kind == HistoryIdentityKind.ROOT.value:
-            if not self.root_fingerprint or self.primary_line is None:
-                raise ValueError("root identity requires root_fingerprint and primary_line")
+            located = self.primary_line is not None or self.primary_source is not None
+            if not self.root_fingerprint or not located:
+                raise ValueError(
+                    "root identity requires root_fingerprint and a located primary "
+                    "(primary_line, or primary_source for a record in another file)"
+                )
             if (
                 self.observation_fingerprint is not None
                 or self.selected_observation_line is not None
@@ -1926,6 +1936,10 @@ def _attempt_failure_facts(
         observation_fingerprint_source=observation_source,
         fault_outcome=fault_outcome,
         primary_line=numbers["primary_line"],
+        primary_source=_optional_str(value.get("primary_source")),
+        primary_source_line=_optional_record_int(
+            value.get("primary_source_line"), index, f"{field_prefix}.primary_source_line"
+        ),
         selected_observation_line=numbers["selected_observation_line"],
         selected_observation_causal_role=_optional_str(
             value.get("selected_observation_causal_role")
