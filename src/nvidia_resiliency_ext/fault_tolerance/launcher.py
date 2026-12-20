@@ -89,6 +89,7 @@ from nvidia_resiliency_ext.fault_tolerance.cli_args import (
     default_rendezvous_timeouts,
     parse_min_max_nnodes,
 )
+from nvidia_resiliency_ext.fault_tolerance.cluster_setup import configure_cluster
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
 from nvidia_resiliency_ext.fault_tolerance.control_logging import agent_log_path
 from nvidia_resiliency_ext.fault_tolerance.cycle_info.grpc_transport import (
@@ -134,6 +135,8 @@ from nvidia_resiliency_ext.fault_tolerance.utils import (
     write_obj_to_ipc_stream,
 )
 from nvidia_resiliency_ext.shared_utils import semconv, telemetry
+from nvidia_resiliency_ext.shared_utils.cluster import CLUSTER_NAMES, DEFAULT_CLUSTER, get_cluster
+from nvidia_resiliency_ext.shared_utils.cluster.k8s import DEFAULT_DOMAIN_LABEL
 from nvidia_resiliency_ext.shared_utils.health_check import NodeHealthCheck
 from nvidia_resiliency_ext.shared_utils.job_metadata import job_id_from_env
 from nvidia_resiliency_ext.shared_utils.log_manager import LogConfig, setup_logger
@@ -2287,7 +2290,11 @@ def launch_agent(
         shutdown_rdzv = False
         logger.error(f"Agent .run() raised SignalException: {e}")
         events.record(agent.get_event_failed())
-        if getattr(config, "is_control_host_agent", False) or agent.any_rank_failed():
+        if (
+            getattr(config, "is_control_host_agent", False)
+            or agent.any_rank_failed()
+            or not get_cluster().exit_zero_on_signal()
+        ):
             logger.warning("Agent interrupted without confirmed completion. Re-raising SignalException.")
             raise
         logger.info("All ranks exited gracefully. Launcher exiting without an error.")
@@ -2746,6 +2753,44 @@ def get_args_parser() -> ArgumentParser:
         help="Run the control supervisor and its services without a local node-agent or training "
         "workers. Use on an external CPU control host; --nnodes counts compute nodes only.",
     )
+    parser.add_argument(
+        "--ft-cluster",
+        "--ft_cluster",
+        type=str,
+        choices=CLUSTER_NAMES,
+        default=DEFAULT_CLUSTER,
+        dest="ft_cluster",
+        help="Cluster (job scheduler) this job runs under; selects how node identity is read. "
+        "Default: slurm.",
+    )
+    parser.add_argument(
+        "--ft-topology-levels",
+        "--ft_topology_levels",
+        type=int,
+        default=0,
+        dest="ft_topology_levels",
+        help="(k8s) Number of switch levels to fold into the infrastructure rank, read from the "
+        "node labels fabric.topograph.run/tier-<N-1> ... tier-0 (broadest first; tier-0 is the "
+        "leaf switch). Every node must have all of them. Default 0: no topology.",
+    )
+    parser.add_argument(
+        "--ft-topology-labels",
+        "--ft_topology_labels",
+        type=str,
+        default="",
+        dest="ft_topology_labels",
+        help="(k8s) Comma-separated node labels for the switch levels, broadest first. "
+        "Overrides --ft-topology-levels, for clusters that use other label names.",
+    )
+    parser.add_argument(
+        "--ft-domain-label",
+        "--ft_domain_label",
+        type=str,
+        default=DEFAULT_DOMAIN_LABEL,
+        dest="ft_domain_label",
+        help="(k8s) Node label that holds the NVLink domain id used by --ft-segment. "
+        "Default: nvidia.com/gpu.clique.",
+    )
 
     #
     # Worker/node size related arguments.
@@ -3122,8 +3167,9 @@ def get_args_parser() -> ArgumentParser:
         type=str,
         default=None,
         dest="ft_segment_health_check_dir",
-        help="Shared directory containing per-task decisions consumed by the segment health check. "
-        "The feature is disabled when omitted.",
+        help="Slurm only. Shared directory containing per-task decisions consumed by the "
+        "segment health check. The feature is disabled when omitted. Ignored with "
+        "--ft-cluster=k8s, where the node check always runs.",
     )
 
     parser.add_argument(
@@ -3835,6 +3881,7 @@ def _should_start_control_supervisor(args):
 
 
 def run(args):
+    configure_cluster(args)
     _validate_launch_mode(args)
     if args.standalone:
         # Single-node development keeps embedded control and runs the agent below.
@@ -3848,6 +3895,12 @@ def run(args):
         raise SystemExit(run_control_host(args))
 
     # Compute-node launchers and the supervisor's node-agent share the agent path.
+    # Record the node's taints now, so later health checks report only new ones.
+    try:
+        get_cluster().capture_baseline()
+    except RuntimeError as exc:
+        logger.warning(f"Could not record the node baseline at startup: {exc}")
+
     # Configure logger based on whether launcher logs should be redirected
     base_log_file = getattr(args, 'ft_per_cycle_applog_prefix', None)
     nvrx_logfile = getattr(args, 'ft_nvrx_logfile', None)

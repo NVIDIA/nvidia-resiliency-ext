@@ -653,6 +653,8 @@ def test_cycle_analyzer_job_identity(monkeypatch, tmp_path, control_only):
         str(tmp_path / "cycles"),
         cycle_info_job_id="training-job" if control_only else None,
         cycle_log_prefix=None,
+        cluster="slurm",
+        cluster_options={},
     )
     # A supervisor child like the job-controller: its output goes to the control log.
     analyzer.start.assert_called_once_with(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

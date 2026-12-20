@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Local test cluster: 1 control plane and 8 fake-GPU workers.
+# Workers 1-2, 3-4, 5-6 and 7-8 stand in for four NVLink domains (cliques).
+# Every worker mounts the same host directory at /shared, which stands in for a shared
+# filesystem (Lustre, NFS). setup.sh fills in __SHARED_DIR__.
+# Label values are made up; they only exercise topology-aware code.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: nvrx-dev
+nodes:
+  - role: control-plane
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-0"
+      fabric.topograph.run/tier-0: "leaf-0"
+      fabric.topograph.run/tier-1: "agg-0"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-0"
+      fabric.topograph.run/tier-0: "leaf-0"
+      fabric.topograph.run/tier-1: "agg-0"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-1"
+      fabric.topograph.run/tier-0: "leaf-1"
+      fabric.topograph.run/tier-1: "agg-0"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-1"
+      fabric.topograph.run/tier-0: "leaf-1"
+      fabric.topograph.run/tier-1: "agg-0"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-2"
+      fabric.topograph.run/tier-0: "leaf-2"
+      fabric.topograph.run/tier-1: "agg-1"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-2"
+      fabric.topograph.run/tier-0: "leaf-2"
+      fabric.topograph.run/tier-1: "agg-1"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-3"
+      fabric.topograph.run/tier-0: "leaf-3"
+      fabric.topograph.run/tier-1: "agg-1"
+      fabric.topograph.run/tier-2: "core-0"
+  - role: worker
+    extraMounts:
+      - hostPath: __SHARED_DIR__
+        containerPath: /shared
+    labels:
+      run.ai/simulated-gpu-node-pool: gpu-pool
+      nvidia.com/gpu.clique: "clique-3"
+      fabric.topograph.run/tier-0: "leaf-3"
+      fabric.topograph.run/tier-1: "agg-1"
+      fabric.topograph.run/tier-2: "core-0"

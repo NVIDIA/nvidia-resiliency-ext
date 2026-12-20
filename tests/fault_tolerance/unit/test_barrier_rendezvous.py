@@ -3276,20 +3276,53 @@ class HandlerProfilingTest(TestCase):
             )
             return False
 
-        handler._segment_health_checker = MagicMock(side_effect=fail_after_event)
+        handler._scheduler_health_checker = MagicMock(side_effect=fail_after_event)
         handler._maybe_increment_unhealthy_count = MagicMock()
 
         with self.assertRaisesRegex(
             ft_rendezvous_barrier_module.UnhealthyNodeException,
-            "Slurm array task segment",
+            "excluded by scheduler state",
         ):
             handler.ensure_node_is_healthy()
 
-        handler._segment_health_checker.assert_called_once_with()
+        handler._scheduler_health_checker.assert_called_once_with()
         handler._maybe_increment_unhealthy_count.assert_called_once_with()
         handler._record.assert_called_once_with(
             message=f"Checking health status of {handler._this_node}."
         )
+
+    def test_scheduler_check_from_cluster_fails_before_gpu_check(self):
+        """A node the scheduler marks bad leaves before the GPU check."""
+        handler = object.__new__(FtRendezvousBarrierHandler)
+        handler._this_node = _NodeDesc("node0", 100, 0)
+        handler._record = MagicMock()
+        handler._scheduler_health_checker = MagicMock(return_value=False)
+        handler._maybe_increment_unhealthy_count = MagicMock()
+
+        with patch.object(ft_rendezvous_barrier_module, "GPUHealthCheck") as gpu_check:
+            with self.assertRaisesRegex(
+                ft_rendezvous_barrier_module.UnhealthyNodeException, "excluded by scheduler state"
+            ):
+                handler.ensure_node_is_healthy()
+
+        gpu_check.assert_not_called()
+        handler._maybe_increment_unhealthy_count.assert_called_once_with()
+
+    def test_scheduler_check_passes_when_healthy(self):
+        """A healthy scheduler answer lets the other checks run."""
+        handler = object.__new__(FtRendezvousBarrierHandler)
+        handler._this_node = _NodeDesc("node0", 100, 0)
+        handler._record = MagicMock()
+        handler._scheduler_health_checker = MagicMock(return_value=True)
+        handler._nic_link_state_checker = None
+        handler._dist_storage_state_checker = None
+        handler._storage_path_checker = None
+
+        with patch.object(ft_rendezvous_barrier_module, "GPUHealthCheck") as gpu_check:
+            gpu_check.return_value.return_value = True
+            handler.ensure_node_is_healthy()
+
+        gpu_check.assert_called_once_with()
 
 
 class HandlerIntegrationTest(BaseRendezvousTest):
@@ -3377,12 +3410,12 @@ class HandlerIntegrationTest(BaseRendezvousTest):
 
         self.assertEqual(handler.settings.segment_health_check_dir, "/shared/nvrx")
         self.assertIsInstance(
-            handler._segment_health_checker,
+            handler._scheduler_health_checker,
             SegmentHealthCheck,
         )
-        self.assertEqual(handler._segment_health_checker.directory, "/shared/nvrx")
-        self.assertEqual(handler._segment_health_checker.job_id, "123")
-        self.assertEqual(handler._segment_health_checker.task_id, "7")
+        self.assertEqual(handler._scheduler_health_checker.directory, "/shared/nvrx")
+        self.assertEqual(handler._scheduler_health_checker.job_id, "123")
+        self.assertEqual(handler._scheduler_health_checker.task_id, "7")
         self.assertTrue(
             any(
                 "Segment health check installed directory=/shared/nvrx job_id=123 task_id=7"
@@ -3391,11 +3424,11 @@ class HandlerIntegrationTest(BaseRendezvousTest):
             )
         )
         with patch.object(
-            handler._segment_health_checker,
+            handler._scheduler_health_checker,
             "_perform_health_check",
             return_value=True,
         ) as check:
-            self.assertTrue(handler._segment_health_checker())
+            self.assertTrue(handler._scheduler_health_checker())
         check.assert_called_once_with()
 
     def test_handler_does_not_install_segment_health_check_on_other_processes(self):
@@ -3422,7 +3455,7 @@ class HandlerIntegrationTest(BaseRendezvousTest):
                 segment_health_check_dir="/shared/nvrx",
             )
 
-        self.assertIsNone(handler._segment_health_checker)
+        self.assertIsNone(handler._scheduler_health_checker)
 
     def test_handler_installs_segment_health_check_for_regular_job_process_zero(self):
         with patch.dict(
@@ -3444,9 +3477,9 @@ class HandlerIntegrationTest(BaseRendezvousTest):
                 segment_health_check_dir="/shared/nvrx",
             )
 
-        self.assertIsInstance(handler._segment_health_checker, SegmentHealthCheck)
-        self.assertEqual(handler._segment_health_checker.job_id, "456")
-        self.assertEqual(handler._segment_health_checker.task_id, "456")
+        self.assertIsInstance(handler._scheduler_health_checker, SegmentHealthCheck)
+        self.assertEqual(handler._scheduler_health_checker.job_id, "456")
+        self.assertEqual(handler._scheduler_health_checker.task_id, "456")
 
     def test_create_handler_derives_replacement_group_size_for_slurm_array(self):
         """SLURM job arrays derive replacement_group_size from the per-array node count."""
