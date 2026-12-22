@@ -681,6 +681,44 @@ class TestNodeHealthCheck(unittest.TestCase):
 
         self.assertTrue(result)
 
+    def test_logs_failure_evidence_without_changing_verdict(self):
+        checker, _ = self._checker_with_mocked_grpc(
+            output=(
+                '{"failed_checks": ["gpu"], "failed_detail": [{"name": "gpu", "error": "Xid 94"}], '
+                '"failed_checks_ignored": ["logs"], "failed_detail_ignored": [{"name": "logs"}]}'
+            )
+        )
+        with self.assertLogs("nvrx", level="DEBUG") as logs:
+            self.assertFalse(checker._perform_health_check())
+        self.assertEqual(
+            [
+                (record.levelname, record.getMessage())
+                for record in logs.records
+                if not record.getMessage().startswith("Node health check request args:")
+            ],
+            [
+                (
+                    "DEBUG",
+                    "Node health check ignored: failed_checks_ignored=['logs'], "
+                    "failed_detail_ignored=[{'name': 'logs'}]",
+                ),
+                (
+                    "WARNING",
+                    "Node health check failed: failed_checks=['gpu'], "
+                    "failed_detail=[{'name': 'gpu', 'error': 'Xid 94'}]",
+                ),
+            ],
+        )
+
+    def test_empty_failure_details_do_not_add_logs(self):
+        checker, _ = self._checker_with_mocked_grpc(
+            output='{"failed_checks": [], "failed_detail": [], "failed_detail_ignored": []}'
+        )
+        with self.assertLogs("nvrx", level="DEBUG") as logs:
+            self.assertTrue(checker._perform_health_check())
+        self.assertFalse(any("Node health check ignored:" in line for line in logs.output))
+        self.assertTrue(all(record.levelname == "DEBUG" for record in logs.records))
+
     def test_perform_health_check_passes_when_only_ignored_checks_failed(self):
         checker, _ = self._checker_with_mocked_grpc(
             output=(
@@ -689,9 +727,12 @@ class TestNodeHealthCheck(unittest.TestCase):
             )
         )
 
-        result = checker._perform_health_check()
-
-        self.assertTrue(result)
+        with self.assertLogs("nvrx", level="DEBUG") as logs:
+            self.assertTrue(checker._perform_health_check())
+        ignored = [line for line in logs.output if "Node health check ignored:" in line]
+        self.assertEqual(len(ignored), 1)
+        self.assertIn("sw_sys_logs_general_error", ignored[0])
+        self.assertTrue(all(record.levelname == "DEBUG" for record in logs.records))
 
     def test_perform_health_check_ignores_non_json_output(self):
         checker, _ = self._checker_with_mocked_grpc(output="health check script completed")
