@@ -66,6 +66,12 @@ _DIAGNOSTIC_CONTEXT_PATTERNS: tuple[tuple[str, Pattern[str]], ...] = (
 #: the log and ordinary analysis already has it - and "NODE FAILURE" is
 #: category 2. Matching either here reports an outside stop that never
 #: happened.
+#: The catch-all row: any line that merely looks like an exception. It is the
+#: id that every other row is more specific than, so both the assembler and
+#: the sibling stream need to name it to tell "nothing recognised this" from
+#: "something recognised this precisely". One definition, beside the row.
+GENERIC_OBSERVED_REGISTRY_ID = "observed_exception"
+
 SCHEDULER_CANCELLATION_RE = re.compile(
     r"\*\*\* (?:JOB|STEP) \S+ ON \S+ CANCELLED AT \S+"
     r"(?!.*DUE TO (?:TASK|NODE) FAILURE).*\*\*\*",
@@ -188,6 +194,24 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # The launcher refusing a node at the rendezvous. A confirmation
+        # rather than a root candidate: the check runs when a node tries to
+        # join, which is after the previous cycle has already ended, so a
+        # refusal is never what ended the cycle it is found beside. Left
+        # selectable it becomes the primary on any cycle whose own log holds
+        # no root candidate - a cycle that trained for an hour and closed on
+        # a peer-connection loss would be attributed to a refusal that had
+        # not happened yet.
+        registry_id="node_health_check_failed",
+        pattern=re.compile(
+            r"UnhealthyNodeException:\s*Node\s+\S+\s+"
+            r"(?:is unhealthy|has an unhealthy \w+|has unhealthy [\w ]+"
+            r"|has invalid or unreadable paths)",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
+    ),
+    SignatureRegistryRow(
         # slurmstepd's own marker for a step that was stopped rather than one
         # that ended. Category 1 names it, but nothing matched it, because the
         # marker says neither "scancel" nor "user" - it says who was told to
@@ -204,7 +228,7 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
-        registry_id="observed_exception",
+        registry_id=GENERIC_OBSERVED_REGISTRY_ID,
         pattern=re.compile(
             r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):(?:\s|$)"
             r"|\bAssertion(?:Error)?\b.*\bfailed\b",
@@ -460,6 +484,7 @@ _REGISTRY_TRIGGER_TERMS = (
     "scancel",
     "cancelled by user",
     "cancelled at",
+    "unhealthynodeexception",
     "no such file",
     "permission denied",
     "invalid ",
@@ -501,7 +526,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "infra_policy_event": ("slurm", "preempt", "node fail", "node_fail"),
     "time_limit": ("time limit", "wall-time", "walltime", "wall time"),
     "user_cancelled": ("scancel", "cancelled by user", "user "),
-    "observed_exception": ("error", "exception", "assertion"),
+    GENERIC_OBSERVED_REGISTRY_ID: ("error", "exception", "assertion"),
     "configuration_validation_failure": ("invalid ", "missing "),
     "argument_validation_failure": ("invalid argument",),
     "artifact_or_path_not_found": ("no such file or directory",),
@@ -530,6 +555,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
     "scheduler_cancellation_marker": ("cancelled at",),
+    "node_health_check_failed": ("unhealthynodeexception",),
     "host_oom_task_killed": ("out of memory",),
     "allocator_budget_exhausted": ("budget exceeded", "budget exhausted"),
     "storage_capacity_exhausted": ("no space left", "disk quota exceeded"),
@@ -721,6 +747,6 @@ def fingerprint_components(row: SignatureRegistryRow, line: str) -> list[str]:
 
 
 def root_fingerprint(row: SignatureRegistryRow, line: str) -> str | None:
-    if row.registry_id == "observed_exception":
+    if row.registry_id == GENERIC_OBSERVED_REGISTRY_ID:
         return None
     return fingerprint_for(row.registry_id, fingerprint_components(row, line))

@@ -60,6 +60,7 @@ from ..models import (
     RunProgressSummary,
 )
 from .registry import (
+    GENERIC_OBSERVED_REGISTRY_ID,
     NcclRdmaPortLifecycleMatch,
     SignatureRegistryRow,
     diagnostic_context_kind,
@@ -263,7 +264,6 @@ _IDENTITY_REASON_TIMEOUT_PRECURSOR = "observed_precursor_aligned_with_terminal_t
 _IDENTITY_REASON_NEARBY_PRECURSOR = "nearby_high_signal_error_precedes_failure_episode"
 _IDENTITY_REASON_CAUSE_CONFIRMATION = "explicit_cause_confirmation"
 _IDENTITY_REASON_RDMA_PORT_LIFECYCLE = "nccl_rdma_port_error_lifecycle"
-_GENERIC_OBSERVED_REGISTRY_ID = "observed_exception"
 _PRIMARY_ELIGIBLE_OUTCOMES = frozenset({FaultOutcome.TERMINAL.value, FaultOutcome.UNRESOLVED.value})
 _ITERATION_VALUE_RE = re.compile(r"\biteration\s+(?P<iteration>\d+)\b", re.I)
 _CONFIG_PATH_RE = re.compile(
@@ -2570,7 +2570,7 @@ def _failure_evidence_order_key(
     return (
         placed is None,
         placed if placed is not None else 0,
-        match.registry_id == _GENERIC_OBSERVED_REGISTRY_ID,
+        match.registry_id == GENERIC_OBSERVED_REGISTRY_ID,
         match.registry_id or "",
         match.failure_class,
         match.signature,

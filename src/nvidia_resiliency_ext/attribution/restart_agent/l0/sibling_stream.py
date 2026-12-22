@@ -34,7 +34,7 @@ from dataclasses import dataclass
 
 from ..identity import extract_gpu, extract_node, extract_rank, normalized_pattern
 from ..models import CausalRole, FailureEvidence, FaultOutcome, RegistryRole
-from .registry import match_registry, root_fingerprint, signature_for
+from .registry import GENERIC_OBSERVED_REGISTRY_ID, match_registry, root_fingerprint, signature_for
 
 
 @dataclass(frozen=True)
@@ -66,7 +66,19 @@ def classify_sibling_lines(lines: tuple[SourceLine, ...]) -> tuple[FailureEviden
 
     evidence: list[FailureEvidence] = []
     for item in lines:
-        for row in match_registry(item.text):
+        rows = match_registry(item.text)
+        # A line that the registry recognises specifically is not also a
+        # generic one. "UnhealthyNodeException: Node <node> is unhealthy"
+        # matches both the health-check row and the catch-all exception row,
+        # and the catch-all is a root candidate: a refusal that the specific
+        # row deliberately keeps out of the running came back in under the
+        # generic name, and a cycle that trained for an hour could still be
+        # blamed on the next restart's refusal. Dropping the catch-all when
+        # something specific matched is what makes the specific row's own
+        # role mean anything.
+        if len(rows) > 1:
+            rows = tuple(row for row in rows if row.registry_id != GENERIC_OBSERVED_REGISTRY_ID)
+        for row in rows:
             evidence.append(
                 FailureEvidence(
                     failure_class=row.registry_id,
