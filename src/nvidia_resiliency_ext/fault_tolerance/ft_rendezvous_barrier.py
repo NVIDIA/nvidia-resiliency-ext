@@ -2409,30 +2409,35 @@ class _RendezvousBarrierState:
             log.error(f"Failed to set shutdown: {e}")
 
     def open_rendezvous(self):
-        """Open the next round (N+1) for participants to join after failure detection.
+        """Open the round after the running one, for participants to join.
 
-        After completing round N, _round=N and round_done_N=1 (closed). This creates
-        round_done_{N+1}=0, which is the key polled by:
+        With round N running, this creates round_done_{N+1}=0, which is the key polled by:
           - is_next_round_open() on healthy training nodes
           - _wait_for_rendezvous_open() (via _sync_from_per_round_state) on hot spares
             and restarting nodes
 
+        Callers are in one of three states, told apart by round_done_{_round}:
+          - closed: _round is the running round (launchers, and a control host before
+            its per-round scan ran). Open _round + 1.
+          - not opened or open: _round is the running round + 1 (a control host after
+            its scan, or a node gathering the next round). Open _round if not opened yet.
+
         RACE CONDITION SAFETY:
-        Multiple launchers detecting the same failure concurrently all target the same
-        round_done_{N+1} key and write the same "0" value — this is idempotent.
-
-        The check() guard ensures only the first caller writes; subsequent callers defer:
-        - If round_done_{N+1} does not exist: safe to open → set to "0"
-        - If round_done_{N+1} already exists: another node already opened it → defer
+        Concurrent callers all target the same key and write the same "0" value — this
+        is idempotent. The check() guard ensures only the first caller writes; the
+        others find the round already opened and defer.
         """
-        next_round_done_key = round_done_key(self.run_id, self._round + 1)
-        if self.store.check([next_round_done_key]):
-            log.debug(f"open_rendezvous() deferred - round_done_{self._round + 1} already exists.")
-            self.publish_cycle_end_as_host()  # the current cycle ended (store host only)
-            return
+        round_id = self._round
+        key = round_done_key(self.run_id, round_id)
+        if self.store.check([key]) and int(self.store.get(key).decode('utf-8')) == 1:
+            round_id += 1  # _round is closed: it is the running round
 
-        self.store.set(next_round_done_key, "0".encode('utf-8'))
-        log.debug(f"Opened round {self._round + 1} for joining")
+        next_key = round_done_key(self.run_id, round_id)
+        if self.store.check([next_key]):
+            log.debug(f"open_rendezvous() deferred - round_done_{round_id} already exists.")
+        else:
+            self.store.set(next_key, "0".encode('utf-8'))
+            log.debug(f"Opened round {round_id} for joining")
         self.publish_cycle_end_as_host()  # the current cycle ended (store host only)
 
 
