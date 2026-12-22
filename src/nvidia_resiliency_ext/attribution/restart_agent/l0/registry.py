@@ -52,6 +52,26 @@ _DIAGNOSTIC_CONTEXT_PATTERNS: tuple[tuple[str, Pattern[str]], ...] = (
     ),
 )
 
+#: slurmstepd's marker for a step that was stopped from outside the run.
+#:
+#: Defined once and used in two places: the row below, which is how the
+#: marker is read when it lands in the application log, and the slurm_out
+#: probe, which is how it is read when it lands in the batch output. The two
+#: readers see the same line in different files, so a line either is this
+#: marker or is not - one rule, not a copy per reader that can drift.
+#:
+#: slurm closes a step with the same marker however it ended, so the reason
+#: is what separates a stop from outside from a step torn down because
+#: something in it failed. "TASK FAILURE" is that teardown - the fault is in
+#: the log and ordinary analysis already has it - and "NODE FAILURE" is
+#: category 2. Matching either here reports an outside stop that never
+#: happened.
+SCHEDULER_CANCELLATION_RE = re.compile(
+    r"\*\*\* (?:JOB|STEP) \S+ ON \S+ CANCELLED AT \S+"
+    r"(?!.*DUE TO (?:TASK|NODE) FAILURE).*\*\*\*",
+    re.I,
+)
+
 _CONDITIONAL_CAUSE_RE = re.compile(
     r"\b(?:might|may|could) be caused by\b"
     r"|\bit is possible that\b"
@@ -165,6 +185,17 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
             r"\b(?:time limit|wall[- ]?time)\b",
             re.I,
         ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
+        # slurmstepd's own marker for a step that was stopped rather than one
+        # that ended. Category 1 names it, but nothing matched it, because the
+        # marker says neither "scancel" nor "user" - it says who was told to
+        # stop and when. It is a root candidate because on a cancelled run
+        # nothing else is: the application log holds only whichever thread was
+        # mid-handoff when the ranks went away.
+        registry_id="scheduler_cancellation_marker",
+        pattern=SCHEDULER_CANCELLATION_RE,
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
@@ -428,6 +459,7 @@ _REGISTRY_TRIGGER_TERMS = (
     "walltime",
     "scancel",
     "cancelled by user",
+    "cancelled at",
     "no such file",
     "permission denied",
     "invalid ",
@@ -497,6 +529,7 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
         "core dumped",
     ),
     "cuda_oom_confirmation": ("cuda failure", "calloc async"),
+    "scheduler_cancellation_marker": ("cancelled at",),
     "host_oom_task_killed": ("out of memory",),
     "allocator_budget_exhausted": ("budget exceeded", "budget exhausted"),
     "storage_capacity_exhausted": ("no space left", "disk quota exceeded"),

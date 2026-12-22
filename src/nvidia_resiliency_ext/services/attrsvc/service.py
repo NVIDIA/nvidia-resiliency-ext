@@ -39,7 +39,7 @@ from nvidia_resiliency_ext.attribution.restart_agent.infrastructure.log_source i
     LogSource,
 )
 
-from . import host_oom
+from . import host_oom, scheduler_cancellation
 from .config import PRINT_PREVIEW_MAX_BYTES, Settings
 from .restart_agent_backend import (
     LogConvergencePolicy,
@@ -144,10 +144,13 @@ def _sibling_evidence_factory(
     def host_oom_probe(log_path: str) -> host_oom.SiblingEvidence | None:
         return host_oom.probe(log_path, allowed_root=allowed_root)
 
-    logger.info("Sibling evidence: enabled (host OOM)")
+    def cancellation_probe(log_path: str) -> host_oom.SiblingEvidence | None:
+        return scheduler_cancellation.probe(log_path, allowed_root=allowed_root)
+
+    logger.info("Sibling evidence: enabled (host OOM, scheduler cancellation)")
     return sibling_evidence_log_source_factory(
         build_log_source_factory(restart_config),
-        (host_oom_probe,),
+        (host_oom_probe, cancellation_probe),
     )
 
 
