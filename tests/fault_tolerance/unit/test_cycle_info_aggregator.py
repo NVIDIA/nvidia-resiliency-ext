@@ -8,7 +8,12 @@ from nvidia_resiliency_ext.fault_tolerance.cycle_info.aggregator import (
     CycleEndReportAggregator,
     CycleEndReports,
 )
-from nvidia_resiliency_ext.fault_tolerance.cycle_info.messages import build_cycle_info
+from nvidia_resiliency_ext.fault_tolerance.cycle_info.messages import (
+    MULTI_LAUNCHERS_PER_NODE_ENV,
+    build_cycle_info,
+    launcher_node_id,
+)
+from nvidia_resiliency_ext.fault_tolerance.utils import slurm_nodelist_to_hostnames
 from nvidia_resiliency_ext.shared_utils.proto import nvrx_interface_pb2 as pb
 
 START = build_cycle_info(
@@ -194,15 +199,28 @@ def test_ties_in_detection_time_are_all_first():
     assert end_report.first_detected_timestamp == "1970-01-01T00:00:10.000Z"
 
 
-def test_first_detected_nodes_are_compressed_like_the_active_nodes():
-    """Short host names in SLURM node range format; launchers of one host count once."""
-    reports = [
-        _failed("cpu-0013.cm.cluster_123", 10_000),
-        _failed("cpu-0013.cm.cluster_456", 10_000),
-        _failed("cpu-0014.cm.cluster", 10_000),
-        _failed("cpu-0016.cm.cluster", 10_000),
-    ]
+def test_first_detected_nodes_are_compressed_like_the_active_nodes(monkeypatch):
+    """One launcher per host: short host names in SLURM node range format."""
+    monkeypatch.delenv(MULTI_LAUNCHERS_PER_NODE_ENV, raising=False)
+    hosts = ("cpu-0013.cm.cluster", "cpu-0014.cm.cluster", "cpu-0016.cm.cluster")
+    reports = [_failed(launcher_node_id(host, pid=123), 10_000) for host in hosts]
     assert aggregate(reports).first_detected_nodes == "cpu-[0013-0014,0016]"
+
+
+def test_first_detected_nodes_keep_the_launchers_of_a_shared_host(monkeypatch):
+    """Several launchers per host: the node_ids keep the pid, and the range expands back to
+    them."""
+    monkeypatch.setenv(MULTI_LAUNCHERS_PER_NODE_ENV, "1")
+    first = [
+        launcher_node_id("cpu-0013.cm.cluster", pid=123),
+        launcher_node_id("cpu-0013.cm.cluster", pid=456),
+        launcher_node_id("cpu-0014.cm.cluster", pid=789),
+    ]
+    later = launcher_node_id("cpu-0014.cm.cluster", pid=790)
+    reports = [_failed(node_id, 10_000) for node_id in first] + [_failed(later, 11_000)]
+    first_detected_nodes = aggregate(reports).first_detected_nodes
+    assert first_detected_nodes == "cpu-0013_[123,456],cpu-0014_[789]"
+    assert slurm_nodelist_to_hostnames(first_detected_nodes) == first
 
 
 def test_duplicate_reports_keep_the_first():

@@ -101,10 +101,13 @@ message JobCycleEndReport {
   // to their clock skew. The cycle's end is NVRxCycleInfo.cycle_end_time.
   string first_detected_timestamp = 2;
 
-  // Nodes whose launchers observed the end first (several when they tie), in SLURM node range
-  // format like active_nodes (e.g. "node[001-002]"): short host names, each once. Empty when
-  // no launcher observed the end itself. From every end report received: these launchers
-  // can be missing from launcher_end_reports (see there).
+  // The launchers that observed the end first (several when they tie): their node_ids
+  // (NodeCycleEndReport.node_id), each once, in SLURM node range format like active_nodes.
+  // With one launcher per host these are short host names (e.g. "node[001-002]"). With
+  // several launchers per host they keep the pid, "<short host name>_<launcher pid>"
+  // (e.g. "node001_[1234,5678]"), so they name launchers, not the hosts of active_nodes.
+  // Empty when no launcher observed the end itself. From every end report received: these
+  // launchers can be missing from launcher_end_reports (see there).
   string first_detected_nodes = 3;
 
   // End reports of the launchers, except those that only followed a peer's restart
