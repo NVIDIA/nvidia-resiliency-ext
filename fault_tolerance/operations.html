@@ -138,8 +138,12 @@ node, and the cycle analyzer writes the job-wide summary to the record’s
 completed, otherwise the end reason of the first launcher that observed the end (its
 workers failed or were stopped). It is concluded from every report received, including
 those <code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code> leaves out.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">first_detected_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code>: when, and on which
-nodes (Slurm range format), the end was first observed.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">first_detected_timestamp</span></code> and <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code>: when, and by which
+launchers, the end was first observed. <code class="docutils literal notranslate"><span class="pre">first_detected_nodes</span></code> lists their
+<code class="docutils literal notranslate"><span class="pre">node_id</span></code> values in Slurm range format (e.g. <code class="docutils literal notranslate"><span class="pre">node[001-002]</span></code>). When
+<code class="docutils literal notranslate"><span class="pre">NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE</span></code> is set they keep the <code class="docutils literal notranslate"><span class="pre">_&lt;pid&gt;</span></code> suffix
+(e.g. <code class="docutils literal notranslate"><span class="pre">node001_[1234,5678]</span></code>), so they name launchers rather than the hosts of
+<code class="docutils literal notranslate"><span class="pre">active_nodes</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">launcher_end_reports</span></code>: the reports of the 256 earliest launchers, sorted by
 detection time, leaving out launchers that only followed a peer’s restart. Each has
 <code class="docutils literal notranslate"><span class="pre">node_id</span></code> (the short host name, as in <code class="docutils literal notranslate"><span class="pre">active_nodes</span></code>, with <code class="docutils literal notranslate"><span class="pre">_&lt;pid&gt;</span></code> appended when
