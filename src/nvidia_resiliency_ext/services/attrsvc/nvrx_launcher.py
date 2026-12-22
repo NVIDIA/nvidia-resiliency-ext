@@ -22,6 +22,12 @@ limit from one the monitor acted on, and the distinction is not a formality:
 one cycle of one job logged 1005 of the first line and not one of the second.
 The ranks were slow and then recovered. So both counts are reported, rather
 than a boolean that would have called that cycle a kill.
+
+The same file answers a second question nothing else can. When the launcher
+restarts a cycle in place, slurm is never involved - the job runs on - so the
+batch output is silent, and the application log holds only the surviving
+ranks noticing the store vanish. torchelastic's exit report, written here, is
+the only record of which worker died and how; see ``worker_exit_evidence``.
 """
 
 from __future__ import annotations
@@ -381,6 +387,230 @@ def section_timeout_evidence(
         heading=_HEADING,
         lines=tuple(lines),
         omitted=max(0, warnings + killed - len(examples) - len(kill_examples)),
+    )
+
+
+#: torchelastic's own report of the first worker to die, which names the exit
+#: code, the local rank and the binary. It is the only record of an in-job
+#: restart's cause: slurm never sees one, so ``slurm_out`` is silent, and the
+#: application log holds only the surviving ranks noticing the store vanish.
+_EXIT_REPORT_RE = re.compile(
+    r"failed \(exitcode: (?P<code>-?\d+)\) local_rank: (?P<local_rank>\d+)"
+)
+
+#: The launcher labels the failure of application-log cycle N as ``Cycle: N+1``
+#: - the cycle it is about to start. Checked against three cycles of a run.
+_FAILURE_EVENT_RE = re.compile(r"Cycle: (?P<cycle>\d+) Event: failure_detected")
+
+#: torchelastic stamps its own lines ``E1104 14:05:33.577000``: month and day,
+#: no year. The year comes from the launcher's own fully dated lines in the
+#: same file, so both sides of the comparison stay on one clock.
+_ELASTIC_WHEN_RE = re.compile(
+    r"^[EWIF](?P<month>\d{2})(?P<day>\d{2}) (?P<time>\d{2}:\d{2}:\d{2})\.(?P<frac>\d+)"
+)
+
+#: How close to the cycle's failure event an exit report has to be. They are
+#: written in the same second; this is slack, not a search.
+_EXIT_WINDOW_SECONDS = 120.0
+
+#: What a negative exit code means, because the three that matter here mean
+#: very different things. SIGABRT is the process ending itself - a fatal error
+#: it already printed - so the reason is usually in the application log. The
+#: other two are something outside ending it, and nothing in the log will say
+#: why. Calling them all "killed" sent a cycle whose own log held an
+#: uncorrectable NVLink error to the off-file category instead.
+_SIGNAL_MEANING = {
+    "-6": "SIGABRT, the process aborting itself after a fatal error it reported",
+    "-9": "SIGKILL, something outside ending it with no warning",
+    "-11": "SIGSEGV, the process crashing",
+    "-15": "SIGTERM, an orderly stop asked for from outside",
+}
+
+_EXIT_HEADING = (
+    "--- the launcher's record of the worker that died, read from nvrx/ "
+    "(not part of this log) ---"
+)
+
+
+def _elastic_when(line: str, year: int | None) -> float | None:
+    """The timestamp on a torchelastic line, dated from the launcher's own."""
+
+    match = _ELASTIC_WHEN_RE.match(line)
+    if match is None or year is None:
+        return None
+    try:
+        stamp = datetime.datetime.strptime(
+            f"{year}-{match.group('month')}-{match.group('day')} {match.group('time')}",
+            "%Y-%m-%d %H:%M:%S",
+        ).timestamp()
+    except ValueError:
+        return None
+    return stamp + int(match.group("frac")[:6].ljust(6, "0")) / 1_000_000.0
+
+
+def worker_exit_evidence(
+    log_path: str,
+    *,
+    allowed_root: str | None = None,
+) -> SiblingEvidence | None:
+    """What the launcher recorded about the worker whose death ended this cycle.
+
+    A cycle that NVRx restarts in place leaves no trace with slurm at all - the
+    job runs on, so no batch output says anything - and the application log
+    records only the ranks that noticed the store disappear. The exit code is
+    the one thing that names what happened, and it is written here.
+    """
+
+    job_id = cycle_job_id(log_path)
+    cycle_id = cycle_number(log_path)
+    if job_id is None or cycle_id is None:
+        return None
+
+    directory = launcher_log_dir(log_path, job_id)
+    if allowed_root and not path_is_under_allowed_root(directory, allowed_root):
+        logger.debug("launcher log directory outside the allowed root: %s", directory)
+        return None
+    try:
+        names = sorted(
+            name
+            for name in os.listdir(directory)
+            if name.startswith(f"nvrx_{job_id}_") and name.endswith(".log") and "_grpc_" not in name
+        )
+    except OSError:
+        return None
+
+    anchors: list[float] = []
+    neighbours: list[float] = []
+    reports: list[tuple[float, str, int, str, str]] = []
+    for name in names:
+        path = os.path.join(directory, name)
+        # The file lives at nvrx/<job>/logs/<name>, so a citation naming it
+        # "nvrx/<name>" points at nothing a reader can open.
+        relative = os.path.join("nvrx", job_id, "logs", name)
+        # A named pipe reports a size of zero and blocks in open until a
+        # writer arrives, which would hold the analysis worker forever.
+        if not os.path.isfile(path):
+            continue
+        if allowed_root and not path_is_under_allowed_root(path, allowed_root):
+            continue
+        year: int | None = None
+        try:
+            if os.path.getsize(path) > _MAX_BYTES:
+                logger.debug("launcher log too large to scan: %s", path)
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                for number, line in enumerate(handle, start=1):
+                    stripped = line.strip()
+                    dated = _when(stripped)
+                    if dated is not None:
+                        # Review on #550: the launcher's own year, carried
+                        # forward from the most recent dated line rather than
+                        # fixed at the first. A log open across New Year would
+                        # otherwise date January's year-less torchelastic
+                        # stamps to the old year, putting them a year away
+                        # from their failure event and dropping them.
+                        year = datetime.datetime.fromtimestamp(dated).year
+                    event = _FAILURE_EVENT_RE.search(stripped)
+                    if event is not None and dated is not None:
+                        # Every cycle's failure event, not only this cycle's:
+                        # the neighbours are what bound this cycle's window.
+                        reported = int(event.group("cycle"))
+                        if reported == cycle_id + 1:
+                            anchors.append(dated)
+                        else:
+                            neighbours.append(dated)
+                        continue
+                    found = _EXIT_REPORT_RE.search(stripped)
+                    if found is not None:
+                        when = _elastic_when(stripped, year)
+                        if when is not None:
+                            reports.append((when, relative, number, stripped, found.group("code")))
+        except OSError:
+            continue
+
+    if not anchors or not reports:
+        return None
+    first, last = min(anchors), max(anchors)
+    start, end = first - _EXIT_WINDOW_SECONDS, last + _EXIT_WINDOW_SECONDS
+    # Review on #550: an exit report carries no cycle of its own, so a flat
+    # pad around this cycle's failure events reaches into a neighbour that
+    # failed inside the pad - and a cycle that dies a minute after this one
+    # then contributes its exit codes here, which is how a self-abort and an
+    # unrelated outside kill end up reported as one cycle's. The neighbours'
+    # own failure events are the boundary: halfway to one, so neither side
+    # claims a report the other has a better claim to.
+    for when in neighbours:
+        if when <= first:
+            start = max(start, (when + first) / 2)
+        elif when >= last:
+            end = min(end, (last + when) / 2)
+    mine = [report for report in reports if start <= report[0] <= end]
+    if not mine:
+        return None
+
+    # Review on #550: one example of each distinct code before any second
+    # example of a code already shown. Taking the first few in file order
+    # dropped the only -6 when three -9s came first - and the -6 is the one
+    # that says the process ended itself, which is the whole distinction
+    # this probe exists to make.
+    shown: set[str] = set()
+    examples: list[tuple[float, str, int, str, str]] = []
+    for report in mine:
+        if report[4] not in shown:
+            shown.add(report[4])
+            examples.append(report)
+    for report in mine:
+        if len(examples) >= _MAX_EXAMPLES:
+            break
+        if report not in examples:
+            examples.append(report)
+    lines = [
+        SiblingLine(origin=origin, origin_line=number, text=text)
+        for _, origin, number, text, _ in examples
+    ]
+
+    counts: dict[str, int] = {}
+    for *_, code in mine:
+        counts[code] = counts.get(code, 0) + 1
+    # Review on #550: a tally per code, each phrased so the registry row for
+    # that code can match it on its own. One combined sentence only ever
+    # matched whichever code sorted first, so a cycle reporting both a -9 and
+    # a -6 lost the self-abort confirmation entirely.
+    for code in sorted(counts, key=int):
+        meaning = _SIGNAL_MEANING.get(code)
+        spelled = f" - {meaning}" if meaning else ""
+        lines.append(
+            SiblingLine(
+                origin="nvrx",
+                origin_line=None,
+                text=(
+                    f"in cycle {cycle_id} a worker exited with {code}{spelled}"
+                    f" ({counts[code]} report{'s' if counts[code] != 1 else ''})"
+                ),
+            )
+        )
+    # Review on #550: the launcher writes the failure before it checks what
+    # restart budget is left, so this evidence cannot say the cycle was
+    # restarted. On the last cycle of a job that ran out of budget it would
+    # be describing a restart that never happened, to whoever is reading the
+    # final failure.
+    lines.append(
+        SiblingLine(
+            origin="nvrx",
+            origin_line=None,
+            text=(
+                f"the launcher detected the failure that ended cycle {cycle_id}"
+                " and recorded these exits. Whether the cycle was restarted is"
+                " not stated here - the launcher writes this before it checks"
+                " its remaining budget. Slurm records none of it either way,"
+                " because the job itself kept running"
+            ),
+        )
+    )
+    return SiblingEvidence(
+        heading=_EXIT_HEADING,
+        lines=tuple(lines),
+        omitted=max(0, len(mine) - len(examples)),
     )
 
 

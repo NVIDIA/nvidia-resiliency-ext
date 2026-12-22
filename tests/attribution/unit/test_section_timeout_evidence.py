@@ -432,6 +432,165 @@ def test_a_named_pipe_does_not_hold_the_analysis(experiment):
     assert any("has been open for" in line.text for line in found.lines)
 
 
+def _at(offset: int) -> str:
+    """mm:ss at ``offset`` seconds past 16:07:00, so an offset may exceed a minute."""
+
+    return f"{7 + offset // 60:02d}:{offset % 60:02d}"
+
+
+def _failure_event_line(*, cycle: int, offset: int = 0) -> str:
+    """The launcher's own failure event, which anchors a cycle's exit reports."""
+
+    return (
+        f"2026-11-22 16:{_at(offset)},100 [INFO] [node-a] [workload:0(0) infra:1(0)] "
+        f"profiling.py:96   - Cycle: {cycle} Event: failure_detected Node: node-a Rank: 1"
+    )
+
+
+def _exit_report_line(*, cycle: int, code: int, local_rank: int = 0, offset: int = 0) -> str:
+    """torchelastic's report, stamped with its own year-less clock."""
+
+    del cycle  # the report carries no cycle; the event before it places it
+    return (
+        f"E1122 16:{_at(offset)}.120000 1 "
+        "torch/distributed/elastic/multiprocessing/api.py:1002] "
+        f"failed (exitcode: {code}) local_rank: {local_rank}"
+        " (pid: 4050528) of binary: numactl"
+    )
+
+
+def _write_exit_log(nvrx, body) -> None:
+    (nvrx / f"nvrx_{JOB}_date_26-11-22_time_16-00-00.log").write_text("\n".join(body) + "\n")
+
+
+def _exit_report(nvrx, *, cycle: int, code: int, local_rank: int = 0) -> None:
+    """The launcher's failure event for a cycle, and torchelastic's report.
+
+    The launcher labels the failure of application-log cycle N as
+    ``Cycle: N+1`` - the cycle it is about to start.
+    """
+
+    _write_exit_log(
+        nvrx,
+        [
+            _failure_event_line(cycle=cycle),
+            _exit_report_line(cycle=cycle, code=code, local_rank=local_rank),
+        ],
+    )
+
+
+def test_the_worker_exit_report_is_read_and_placed_in_its_cycle(experiment):
+    """An in-job restart leaves its only trace here.
+
+    Slurm never sees one - the job runs on, so the batch output says nothing -
+    and the application log holds only the surviving ranks noticing the store
+    vanish. The exit code is what names the cause.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    _, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=4, code=-9)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    assert evidence is not None, "cycle 3's failure is the launcher's 'Cycle: 4'"
+    assert "exitcode: -9" in evidence.lines[0].text
+    # One tally per code, each matchable on its own (review on #550).
+    tally = next(line.text for line in evidence.lines if "a worker exited with" in line.text)
+    assert "a worker exited with -9" in tally
+    # The code alone is ambiguous; what it means is the useful part.
+    assert "SIGKILL" in tally and "outside" in tally
+    row = next(r for r in MVP_SIGNATURES if r.registry_id == "worker_exited_on_signal")
+    assert row.role == RegistryRole.ROOT_CANDIDATE.value
+    assert row.pattern.search(evidence.lines[0].text)
+    assert row.pattern.search(tally), "the tally must match the row on its own"
+
+
+def test_another_cycles_worker_exit_is_not_ours(experiment):
+    _, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=9, code=-9)
+
+    assert nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3)) is None
+
+
+def test_a_self_abort_is_not_reported_as_an_outside_kill(experiment):
+    """-6 is the process ending itself, and its reason is in the application log.
+
+    Spelling every negative code as "killed" sent a cycle whose own log held an
+    uncorrectable NVLink error to the off-file category three times out of
+    three, instead of to the hardware one.
+    """
+
+    _, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=4, code=-6, local_rank=3)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+    tally = next(line.text for line in evidence.lines if "a worker exited with" in line.text)
+
+    assert "SIGABRT" in tally
+    assert "aborting itself" in tally
+    assert "outside" not in tally, "a self-abort must not read as an external kill"
+
+
+def test_a_self_abort_confirms_a_cause_rather_than_being_one():
+    """-6 cannot be the root; the reason it aborted is in the log above it.
+
+    As a root candidate it outranked an uncorrectable NVLink error in the same
+    cycle three runs out of three, sending the verdict to the off-file
+    category instead of the hardware one.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import (
+        MVP_SIGNATURES,
+        RegistryRole,
+    )
+
+    rows = {row.registry_id: row for row in MVP_SIGNATURES}
+    killed, aborted = rows["worker_exited_on_signal"], rows["worker_self_aborted"]
+
+    assert killed.role == RegistryRole.ROOT_CANDIDATE.value
+    assert aborted.role == RegistryRole.CAUSE_CONFIRMATION.value
+
+    outside = "failed (exitcode: -9) local_rank: 0 (pid: 1) of binary: numactl"
+    self_abort = "failed (exitcode: -6) local_rank: 3 (pid: 2) of binary: numactl"
+    assert killed.pattern.search(outside) and not aborted.pattern.search(outside)
+    assert aborted.pattern.search(self_abort) and not killed.pattern.search(self_abort)
+
+
+def test_the_exit_report_is_cited_where_a_reader_can_find_it(experiment):
+    """The same citation shape the section-timeout probe uses: the file lives
+    at nvrx/<job>/logs/<name>, and naming it "nvrx/<name>" points at nothing."""
+
+    base, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=4, code=-9)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3), allowed_root=str(base))
+
+    cited = [line for line in evidence.lines if line.origin_line is not None]
+    assert cited
+    for line in cited:
+        assert line.origin.startswith(f"nvrx/{JOB}/logs/")
+        assert (base / line.origin).exists()
+
+
+def test_a_named_pipe_does_not_hold_the_exit_scan(experiment):
+    """The same hazard the section-timeout scan was fixed for: a pipe reports
+    a size of zero and blocks in open until a writer arrives."""
+
+    base, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=4, code=-9)
+    os.mkfifo(nvrx / f"nvrx_{JOB}_exit_pipe.log")
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3), allowed_root=str(base))
+
+    assert evidence is not None
+    assert "exitcode: -9" in evidence.lines[0].text
+
+
 # --------------------------------------------------------------------------
 # The launchers' own end reports, which the launcher log only stands in for.
 #
@@ -785,3 +944,77 @@ def test_one_writer_the_prefix_does_not_name_is_not_many_ranks(experiment):
     )
 
     assert nvrx_launcher.probe(log) is None
+
+
+def test_each_exit_code_gets_a_tally_a_registry_row_can_match(experiment):
+    """Review on #550: one sentence only ever matched the first code.
+
+    A cycle whose workers report both a -9 and a -6 used to produce a single
+    combined tally. Only the code that sorted first sat directly after "a
+    worker exited with", so the other row never matched and the self-abort
+    confirmation was lost - the one distinction this probe exists to make.
+    """
+
+    from nvidia_resiliency_ext.attribution.restart_agent.l0.registry import MVP_SIGNATURES
+
+    _, logs, nvrx = experiment
+    body = [_failure_event_line(cycle=4)]
+    body += [_exit_report_line(cycle=4, code=-9, local_rank=r, offset=1) for r in range(3)]
+    body.append(_exit_report_line(cycle=4, code=-6, local_rank=7, offset=2))
+    _write_exit_log(nvrx, body)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    assert evidence is not None
+    text = " ".join(line.text for line in evidence.lines)
+    rows = {r.registry_id: r for r in MVP_SIGNATURES}
+    assert rows["worker_exited_on_signal"].pattern.search(text)
+    assert rows["worker_self_aborted"].pattern.search(text), "the -6 must stay matchable"
+    # And an example line of each code survives the sample, not just a tally.
+    shown = [line.text for line in evidence.lines if "exitcode:" in line.text]
+    assert any("exitcode: -6" in t for t in shown), "the only -6 must not be sampled away"
+    assert any("exitcode: -9" in t for t in shown)
+
+
+def test_the_evidence_does_not_claim_a_restart_that_may_not_have_happened(experiment):
+    """Review on #550: the launcher writes this before checking its budget.
+
+    On the last cycle of a job that ran out of restarts, saying the cycle was
+    restarted tells whoever is reading the final failure something untrue.
+    """
+
+    _, logs, nvrx = experiment
+    _exit_report(nvrx, cycle=4, code=-9)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    text = " ".join(line.text for line in evidence.lines)
+    assert "restarted cycle" not in text
+    assert "Whether the cycle was restarted is not stated here" in text
+
+
+def test_a_neighbouring_cycles_exit_is_not_pulled_into_this_one(experiment):
+    """Review on #550: an exit report carries no cycle of its own.
+
+    Two cycles failing a minute apart both fell inside this cycle's padded
+    window, so the neighbour's exit code was reported here - mixing an
+    unrelated outside kill in with a self-abort. The neighbours' own failure
+    events bound the window.
+    """
+
+    _, logs, nvrx = experiment
+    body = [
+        _failure_event_line(cycle=4),
+        _exit_report_line(cycle=4, code=-6, local_rank=0, offset=1),
+        # The next cycle fails 60s later and its worker is killed from outside.
+        _failure_event_line(cycle=5, offset=60),
+        _exit_report_line(cycle=5, code=-9, local_rank=0, offset=61),
+    ]
+    _write_exit_log(nvrx, body)
+
+    evidence = nvrx_launcher.worker_exit_evidence(_cycle_log(logs, 3))
+
+    assert evidence is not None
+    text = " ".join(line.text for line in evidence.lines)
+    assert "exited with -6" in text
+    assert "exited with -9" not in text, "cycle 4's kill is not cycle 3's"

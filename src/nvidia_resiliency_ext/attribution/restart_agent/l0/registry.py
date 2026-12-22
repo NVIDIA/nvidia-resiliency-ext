@@ -204,6 +204,34 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
         role=RegistryRole.ROOT_CANDIDATE.value,
     ),
     SignatureRegistryRow(
+        # torchelastic's report of the worker whose death ended the cycle. On
+        # an in-job restart it is the only record of the cause anywhere: slurm
+        # never sees one, so the batch output is silent, and the application
+        # log holds only the surviving ranks noticing the store vanish.
+        registry_id="worker_exited_on_signal",
+        # Only the codes that mean something outside ended the process. A
+        # worker killed this way leaves no reason anywhere else: slurm did not
+        # see it, and the application log holds only the peers noticing.
+        pattern=re.compile(
+            r"failed \(exitcode: -(?:9|11|15)\) local_rank:|a worker exited with -(?:9|11|15)",
+            re.I,
+        ),
+        role=RegistryRole.ROOT_CANDIDATE.value,
+    ),
+    SignatureRegistryRow(
+        # SIGABRT is the process ending itself after a fatal error it already
+        # printed, so the reason is in this log and this line confirms it
+        # rather than competing with it. As a root candidate it outranked an
+        # uncorrectable NVLink error in the same cycle, three runs out of
+        # three, and sent the verdict to the off-file category.
+        registry_id="worker_self_aborted",
+        pattern=re.compile(
+            r"failed \(exitcode: -6\) local_rank:|a worker exited with -6",
+            re.I,
+        ),
+        role=RegistryRole.CAUSE_CONFIRMATION.value,
+    ),
+    SignatureRegistryRow(
         registry_id="observed_exception",
         pattern=re.compile(
             r"\b[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception):(?:\s|$)"
@@ -428,6 +456,11 @@ MVP_SIGNATURES: tuple[SignatureRegistryRow, ...] = (
 
 _REGISTRY_TRIGGER_TERMS = (
     "error",
+    # The exit report carries "failed", but the tally the probe appends
+    # carries neither that nor any other term here, and the global filter
+    # runs before any row is consulted.
+    "exitcode",
+    "worker exited",
     # Every form of the registration failure names the call, and some name
     # nothing else this list already carries. The global filter runs before
     # any row is consulted, so a line without the usual NCCL wording would
@@ -501,6 +534,8 @@ _ROW_TRIGGER_TERMS: dict[str, tuple[str, ...]] = {
     "infra_policy_event": ("slurm", "preempt", "node fail", "node_fail"),
     "time_limit": ("time limit", "wall-time", "walltime", "wall time"),
     "user_cancelled": ("scancel", "cancelled by user", "user "),
+    "worker_exited_on_signal": ("exitcode", "local_rank", "worker exited"),
+    "worker_self_aborted": ("exitcode", "local_rank", "worker exited"),
     "observed_exception": ("error", "exception", "assertion"),
     "configuration_validation_failure": ("invalid ", "missing "),
     "argument_validation_failure": ("invalid argument",),
