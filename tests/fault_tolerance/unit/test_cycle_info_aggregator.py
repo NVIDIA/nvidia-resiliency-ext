@@ -97,6 +97,18 @@ def test_no_restart_decision_first_is_the_job_reason(end_reason):
     assert list(end_report.launcher_end_reports) == [report]
 
 
+def test_a_follower_that_stopped_for_no_progress_is_listed_after_the_failure():
+    """A launcher that followed a peer's restart, then found no progress itself, ended the
+    job: its report is listed, after the failure that the job's end still names."""
+    failed = _failed("n1", 10_000)
+    no_progress = _report("n0", pb.CycleEndReasonWorkerTerminatedDueToNoProgress, 11_000)
+    end_report = aggregate([no_progress, failed])
+
+    assert end_report.end_reason == pb.CycleEndReasonWorkerFailed
+    assert end_report.first_detected_nodes == "n[1]"
+    assert list(end_report.launcher_end_reports) == [failed, no_progress]
+
+
 def test_an_attribution_stop_of_the_job_controller_is_the_job_reason():
     """Under supervised control the job-controller latches the STOP and no launcher does:
     every launcher reports it as the cause of its stop, so the job's end keeps it."""

@@ -115,6 +115,9 @@ message JobCycleEndReport {
   // up to a limit (256 by default). So when launchers completed before the end was observed
   // elsewhere, the first detecting launchers (first_detected_nodes) come after them, and
   // beyond the limit can be left out; end_reason and first_detected_nodes still name them.
+  // A launcher that followed a peer's restart but then found no progress itself, ending
+  // recovery, is listed (CycleEndReasonWorkerTerminatedDueToNoProgress); its
+  // detected_timestamp is when it saw the peer's restart.
   repeated NodeCycleEndReport launcher_end_reports = 4;
 }
 

@@ -766,15 +766,15 @@ class LocalElasticAgent(SimpleElasticAgent):
             # requeue. Reported through the shared no-restart path so both causes are
             # indistinguishable to downstream tooling, rather than this one looking like
             # an ordinary crash. Publish first: the shutdown reason ends the CycleAnalyzer.
-            # The end was recorded when it was detected (failure or peer restart). A launcher
-            # that saw the end itself now ends the job for no progress, so that is its end
-            # reason; one that only followed a peer's restart keeps DueToPeer, so it is not
-            # taken for an observer of the end. The failures and the detection time recorded
-            # with it are kept.
-            if (
-                self._cycle_end_report is not None
-                and self._cycle_end_report.end_reason != CycleEndReasonWorkerTerminatedDueToPeer
-            ):
+            # The end was recorded when it was detected (failure or peer restart). This
+            # launcher now ends the job for no progress, so that is its end reason, also when
+            # it only followed a peer's restart: its own count reached the limit while the
+            # peer's did not (e.g. a hot spare that joined later and missed cycles), so this
+            # launcher made the decision. A launcher that follows another one's no-progress
+            # decision never gets here (the no-restart path of the monitor loop) and keeps
+            # DueToPeer. The failures and the detection time recorded with it are kept: a
+            # follower's detection is when it saw the peer's restart.
+            if self._cycle_end_report is not None:
                 self._cycle_end_report.end_reason = CycleEndReasonWorkerTerminatedDueToNoProgress
             self._publish_cycle_end_report(wait=True)
             self._rdzv_handler.signal_no_restart(RDZV_SHUTDOWN_REASON_NO_PROGRESS)

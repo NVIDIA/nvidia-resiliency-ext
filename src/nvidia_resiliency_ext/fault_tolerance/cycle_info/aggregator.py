@@ -16,9 +16,10 @@ from ..cycle_info_writer import utc_iso_ms
 from ..utils import hostnames_to_slurm_nodelist
 from .messages import active_launchers
 
-# Launchers that saw the cycle end themselves, rather than following a peer's restart:
-# their workers failed or were stopped on a timeout, or a no-restart decision (attribution,
-# or no training progress across restarts) stopped them.
+# Launchers that saw the cycle end themselves, rather than only following a peer's restart
+# (DueToPeer): their workers failed or were stopped on a timeout, or a no-restart decision
+# (attribution, or no training progress across restarts) stopped them. That includes a
+# launcher that followed a peer's restart and then found no progress itself.
 _OBSERVED_ENDS = (
     pb.CycleEndReasonWorkerFailed,
     pb.CycleEndReasonWorkerTerminatedByRankMonitor,
@@ -41,7 +42,8 @@ class CycleEndReports:
       the launchers tied at it, and its end reason; and the earliest detection of any
       report, for cycles where no launcher observed the end (e.g. completed);
     - the `max_listed` earliest reports, except those of launchers that only followed a
-      peer's restart: a max-heap by detection time, whose root is the latest kept.
+      peer's restart (DueToPeer): a max-heap by detection time, whose root is the latest
+      kept.
     Adding a report is O(log max_listed); the kept reports are sorted once, when listed.
     """
 

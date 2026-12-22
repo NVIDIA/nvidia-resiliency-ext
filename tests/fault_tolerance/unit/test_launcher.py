@@ -804,27 +804,34 @@ class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
         self.assertEqual(report.end_reason, pb.CycleEndReasonWorkerTerminatedDueToNoProgress)
         self.assertEqual((report.detected_timestamp, report.exit_details), (123, '[{"rank":5}]'))
 
-    def test_no_progress_stop_keeps_due_to_peer_of_a_follower(self):
-        """A launcher that only followed a peer's restart is not reported as an observer."""
-        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
+    def test_no_progress_stop_of_a_follower_reports_no_progress(self):
+        """A launcher that followed a peer's restart, then found no progress itself, made the
+        no-restart decision: it reports it, with the time it saw the peer's restart."""
+        agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs, is_next_round_open=True)
         agent._progress_tracker = MagicMock()
         agent._progress_tracker.should_terminate_early.return_value = True
+        recorded = []
 
         def record(end_reason, failures=None):
+            recorded.append(end_reason)
             agent._cycle_end_report = pb.NodeCycleEndReport(
-                end_reason=pb.CycleEndReasonWorkerTerminatedDueToPeer, detected_timestamp=123
+                end_reason=end_reason, detected_timestamp=123
             )
 
         published = []
         self._run(
             agent,
-            WorkerState.FAILED,
+            WorkerState.HEALTHY,
             _record_cycle_end_report=record,
+            # A copy: the report as it was when published.
             _publish_cycle_end_report=lambda wait=False: published.append(
-                agent._cycle_end_report.end_reason
+                pb.NodeCycleEndReport.FromString(agent._cycle_end_report.SerializeToString())
             ),
         )
-        self.assertEqual(published, [pb.CycleEndReasonWorkerTerminatedDueToPeer])
+        self.assertEqual(recorded, [pb.CycleEndReasonWorkerTerminatedDueToPeer])
+        (report,) = published
+        self.assertEqual(report.end_reason, pb.CycleEndReasonWorkerTerminatedDueToNoProgress)
+        self.assertEqual(report.detected_timestamp, 123)
 
     def test_exhausted_restarts_publish_before_stopping_the_workers(self):
         """launch_agent writes the shutdown key after this returns."""
