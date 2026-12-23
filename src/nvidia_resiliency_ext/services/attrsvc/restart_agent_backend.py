@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
+import re
 import stat
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -62,6 +64,7 @@ from nvidia_resiliency_ext.attribution.restart_agent import (
 )
 
 from .restart_agent_logging import RestartAgentLogContext, RestartAgentOperationalLogger
+from .sibling_evidence import cycle_job_id, experiment_sibling_dir
 from .slack import AnalysisIdentity, SlackNotifier, run_name_from_log_path
 
 logger = logging.getLogger(__name__)
@@ -230,6 +233,14 @@ def _enriched_source(result: ModelAnalysisResult) -> str:
     return label
 
 
+#: The job id as a whole name part, not a substring: bounded by the
+#: separators these names use ("slurm-<job>_<task>.out",
+#: "cycle_info.<job>.<attempt>.<cycle>", "<name>_<job>_date_...").
+@functools.lru_cache(maxsize=256)
+def _JOB_ID_RE(job_id: str) -> "re.Pattern[str]":
+    return re.compile(rf"(?<![0-9]){re.escape(job_id)}(?![0-9])")
+
+
 class RestartAgentServiceBackend:
     """Adapt attrsvc's progressive HTTP lifecycle to one RestartAgentRuntime."""
 
@@ -248,6 +259,7 @@ class RestartAgentServiceBackend:
         accumulator_factory: Callable[[str], ProgressiveL0Accumulator] = (ProgressiveL0Accumulator),
         slack_notifier: SlackNotifier | None = None,
         cache_file: str = "",
+        reads_beyond_log: bool = False,
     ) -> None:
         self._cache_file = (cache_file or "").strip()
         self._allowed_root = os.path.realpath(allowed_root)
@@ -257,6 +269,7 @@ class RestartAgentServiceBackend:
         self._convergence = convergence
         self._progressive = progressive
         self._accumulator_factory = accumulator_factory
+        self._reads_beyond_log = reads_beyond_log
         # Always present; reports itself disabled when Slack is not configured.
         self._slack_notifier = SlackNotifier() if slack_notifier is None else slack_notifier
         self._max_completed_results = progressive.max_completed_results
@@ -329,7 +342,75 @@ class RestartAgentServiceBackend:
             stat = os.stat(log_path)
         except OSError:
             return {}
-        return {"mtime": stat.st_mtime, "size": stat.st_size}
+        identity: dict[str, Any] = {"mtime": stat.st_mtime, "size": stat.st_size}
+        if self._reads_beyond_log:
+            identity["sibling"] = self._sibling_identity(log_path)
+        return identity
+
+    def _sibling_identity(self, log_path: str) -> str:
+        """What the files beside the log looked like when they were read.
+
+        An unchanged application log is not enough to serve a verdict from
+        once the analysis reads more than the log. The refusal that explains
+        a cycle can be written to a batch output after the analysis has
+        finished - terminal analysis waits 40 seconds by default - and the
+        log it was analysed from never changes again. Without this the
+        service restarts, sees the same log, and restores the diagnosis made
+        without that evidence.
+
+        Totals rather than a listing: the point is to notice a change, not
+        to say what changed, and a file appended to in place moves the total
+        size even though the directory it is in does not change at all.
+        """
+
+        job_id = cycle_job_id(log_path)
+        if job_id is None:
+            return ""
+        count = 0
+        latest = 0.0
+        total = 0
+        for directory in self._sibling_dirs(log_path, job_id):
+            try:
+                names = os.listdir(directory)
+            except OSError:
+                continue
+            # This job's files only. slurm_out holds every job on the
+            # cluster, so counting all of it ties this verdict to strangers:
+            # another job writing during the analysis keeps the result out
+            # of the cache, and one writing afterwards throws it away on
+            # restart. Both cost a re-analysis and the model calls with it.
+            #
+            # Review on #571: a substring is not this job. A shorter id sits
+            # inside a longer one, so containment counted another job's
+            # outputs as this job's - files the probes reject by their own
+            # anchored name rules - and a stranger could still discard the
+            # verdict, which is the failure this filter exists to prevent.
+            # The id has to be bounded the way these names bound it.
+            names = [name for name in names if _JOB_ID_RE(job_id).search(name)]
+            for name in names:
+                try:
+                    stat = os.stat(os.path.join(directory, name))
+                except OSError:
+                    continue
+                count += 1
+                latest = max(latest, stat.st_mtime)
+                total += stat.st_size
+        return f"{count}:{latest:.6f}:{total}"
+
+    @staticmethod
+    def _sibling_dirs(log_path: str, job_id: str) -> tuple[str, ...]:
+        """The directories the probes read, so a change in them is noticed."""
+
+        return (
+            experiment_sibling_dir(log_path, "slurm_out"),
+            experiment_sibling_dir(log_path, "nvrx", job_id, "logs"),
+            # The bounds the launcher records. Every probe needs these to
+            # decide which cycle owns a record, so a cycle whose metadata
+            # had not been written yet finds no evidence at all - and the
+            # metadata arriving later changes neither directory above, so
+            # without this the stale "nothing found" is restored unchanged.
+            experiment_sibling_dir(log_path, "nvrx", job_id, "cycle_infos"),
+        )
 
     def _save_cache(self, cache_file: str) -> bool:
         """Persist completed analyses and attempt history to ``cache_file``.
@@ -370,6 +451,12 @@ class RestartAgentServiceBackend:
                 "schema": _CACHE_SCHEMA,
                 "saved_at": time.time(),
                 "config_fingerprint": self._config.config_fingerprint,
+                # What a verdict was allowed to read is part of what produced
+                # it. Without this, turning the probes on leaves every saved
+                # log-only verdict valid, and an unchanged log is restored as
+                # completed rather than re-analysed with the evidence beside
+                # it - the upgrade reaching only logs that happen to be new.
+                "reads_beyond_log": self._reads_beyond_log,
                 "entries": entries,
                 "attempt_records": records,
             }
@@ -402,13 +489,20 @@ class RestartAgentServiceBackend:
         # Restoring across a budget or policy change would keep handing back
         # the old advice, because a completed entry is never re-analyzed.
         saved_fingerprint = str(payload.get("config_fingerprint") or "")
-        if saved_fingerprint != self._config.config_fingerprint:
+        saved_reads_beyond = bool(payload.get("reads_beyond_log", False))
+        if (
+            saved_fingerprint != self._config.config_fingerprint
+            or saved_reads_beyond != self._reads_beyond_log
+        ):
             logger.info(
-                "Ignoring cached analyses in %s: restart-agent config changed "
-                "(cache %s, current %s); attempt history is still restored",
+                "Ignoring cached analyses in %s: restart-agent config or source "
+                "mode changed (cache %s reads_beyond_log=%s, current %s "
+                "reads_beyond_log=%s); attempt history is still restored",
                 path,
                 saved_fingerprint or "unset",
+                saved_reads_beyond,
                 self._config.config_fingerprint,
+                self._reads_beyond_log,
             )
             records = payload.get("attempt_records")
             if isinstance(records, list) and records:
@@ -453,6 +547,8 @@ class RestartAgentServiceBackend:
             return False  # log is gone
         if identity.get("size") != item.get("size") or identity.get("mtime") != item.get("mtime"):
             return False  # grew or was rewritten since it was analyzed
+        if identity.get("sibling", "") != str(item.get("sibling") or ""):
+            return False  # the evidence beside it changed, so the verdict may too
         try:
             result = AnalysisResult(**dict(result_payload))
         except TypeError:
@@ -834,7 +930,22 @@ class RestartAgentServiceBackend:
     def _start_terminal(self, entry: _AttemptExecution) -> None:
         if entry.status in {_STATUS_ANALYZING, _STATUS_COMPLETED}:
             return
-        self._ensure_accumulator(entry, allow_eviction=False)
+        # An accumulator here means the analysis is handed a finalized L0A and
+        # never opens a log source, which silently discards a source factory
+        # that was installed to read more than the log - the evidence written
+        # beside it. Correctness of what is read outranks reusing the bytes
+        # already accumulated, so the widened source wins and the pipeline
+        # reads the log itself.
+        if self._reads_beyond_log:
+            # Not creating one is not enough: a progressive submission earlier
+            # in this cycle may already have attached an accumulator, and the
+            # terminal path prefers it whenever it is present. The analysis
+            # would then be handed a finalized L0A built from the log alone
+            # and the probes would never run - the same silent loss this
+            # guard exists to prevent, arrived by a different route.
+            entry.accumulator = None
+        else:
+            self._ensure_accumulator(entry, allow_eviction=False)
         entry.status = _STATUS_ANALYZING
         entry.progressive_phase = "finalizing"
         entry.terminal_at = time.monotonic()
