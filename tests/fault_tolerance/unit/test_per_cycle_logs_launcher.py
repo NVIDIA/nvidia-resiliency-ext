@@ -3,19 +3,105 @@
 
 """Unit tests for launcher pipe functionality in per_cycle_logs module."""
 
+import json
 import os
 import tempfile
 import threading
 import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
+from nvidia_resiliency_ext.fault_tolerance.nico_manager import NicoManager
 from nvidia_resiliency_ext.fault_tolerance.per_cycle_logs import (
     GrpcWriterThread,
     MultiplexingReaderThread,
     PipeBasedLogsSpecs,
 )
+
+
+def test_nico_manager_connects_to_local_writer(tmp_path):
+    specs = PipeBasedLogsSpecs(str(tmp_path / "app.log"))
+    manager = NicoManager(str(tmp_path / "nvrx.log"), specs)
+    packets = []
+
+    def spawn(child, *args):
+        child.settimeout(1)
+        packets.append(json.loads(child.recv(8192)))
+        child.send(b"cycleid=3\n[host] actual kernel line\n")
+        return Mock(poll=Mock(return_value=0))
+
+    with patch.object(NicoManager, "_spawn", side_effect=spawn):
+        try:
+            assert manager.reader is None
+            manager.start_cycle(3)
+            path = tmp_path / "nvrx_collector_cycle3.log"
+            deadline = time.monotonic() + 2
+            while not path.exists() or not path.stat().st_size:
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+        finally:
+            manager.request_shutdown()
+            specs.cleanup()
+            manager.reader.join(2)
+    assert not manager.reader.is_alive()
+    assert packets == [{"operation": "start", "cycle": 3}]
+    assert path.read_text() == "[host] actual kernel line\n"
+
+
+def test_nico_cycle_uses_launcher_destination_not_app_destination(tmp_path):
+    manager = NicoManager(str(tmp_path / "launcher" / "nvrx.log"), Mock())
+    manager.reader = Mock()
+    manager.channel = Mock()
+    manager.start_cycle(7)
+    manager._receive_lines(b"cycleid=7\n[host] test\n")
+    path = manager.logs.enqueue_log.call_args.args[0]
+    assert path == str(tmp_path / "launcher" / "nvrx_collector_cycle7.log")
+    assert manager.current_cycle == 7
+
+
+def test_nico_start_failure_stops_receiver_without_repeated_spawn(tmp_path):
+    logs = Mock()
+    manager = NicoManager(str(tmp_path / "launcher" / "nvrx.log"), logs)
+    with patch.object(NicoManager, "_spawn", side_effect=OSError("denied")) as start:
+        manager.start_cycle(0)
+        manager.reader.join(2)
+        assert not manager.reader.is_alive()
+        manager.start_cycle(1)
+    start.assert_called_once()
+    assert manager.error is None
+    assert manager.closed
+    logs.enqueue_log.assert_not_called()
+
+
+def test_nico_receiver_thread_start_failure_does_not_publish_or_raise(tmp_path):
+    logs = Mock()
+    manager = NicoManager(str(tmp_path / "nvrx.log"), logs)
+    with patch("threading.Thread.start", side_effect=RuntimeError("no thread")):
+        manager.start_cycle(3)
+    assert manager.error == "RuntimeError"
+    assert manager.reader is None
+    logs.enqueue_log.assert_not_called()
+
+
+def test_nico_shutdown_notifies_existing_collector_only():
+    manager = NicoManager("nvrx.log", Mock())
+    manager.request_shutdown()
+    manager.start_cycle(0)
+    assert manager.reader is None
+    assert manager.process is None
+    manager.logs.enqueue_log.assert_not_called()
+
+
+def test_nico_cycle_starts_reuse_receiver():
+    manager = NicoManager("nvrx.log", Mock())
+    manager.reader = Mock()
+    manager.channel = Mock()
+    with patch.object(manager, "_start_receiver") as start:
+        manager.start_cycle(0)
+        manager.start_cycle(1)
+    start.assert_not_called()
+    assert manager.channel.send.call_count == 2
 
 
 class TestLauncherPipeFunctionality:

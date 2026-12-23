@@ -744,6 +744,7 @@ class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
         from nvidia_resiliency_ext.fault_tolerance import launcher
 
         calls = MagicMock()
+        agent._nico_manager = calls.nico
         agent._publish_cycle_end_report = calls.publish
         calls.attach_mock(agent._worker_group.spec.rdzv_handler.signal_no_restart, "signal")
         with contextlib.ExitStack() as stack:
@@ -766,19 +767,19 @@ class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
     def test_completed_publishes_before_the_exit_barrier(self):
         agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
         order = self._run(agent, WorkerState.SUCCEEDED)
-        self.assertEqual(order, ["publish", "_exit_barrier"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "_exit_barrier"])
 
     def test_attribution_stop_publishes_before_signalling_no_restart(self):
         agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs, attribution_stop_requested=True)
         order = self._run(agent, WorkerState.HEALTHY)
-        self.assertEqual(order, ["publish", "signal", "_stop_workers"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "signal", "_stop_workers"])
 
     def test_no_progress_stop_publishes_before_signalling_no_restart(self):
         agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
         agent._progress_tracker = MagicMock()
         agent._progress_tracker.should_terminate_early.return_value = True
         order = self._run(agent, WorkerState.FAILED)
-        self.assertEqual(order, ["publish", "signal", "_stop_workers"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "signal", "_stop_workers"])
 
     def test_no_progress_stop_publishes_its_end_reason_with_what_was_detected(self):
         agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs)
@@ -832,14 +833,14 @@ class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
         order = self._run(
             agent, WorkerState.FAILED, _handle_restart_decision=MagicMock(return_value=False)
         )
-        self.assertEqual(order, ["publish", "_stop_workers"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "_stop_workers"])
 
     def test_peer_restart_without_restarts_left_publishes_before_stopping_the_workers(self):
         agent = _healthy_agent(self.fault_tol_cfg, self.logs_specs, is_next_round_open=True)
         order = self._run(
             agent, WorkerState.HEALTHY, _handle_restart_decision=MagicMock(return_value=False)
         )
-        self.assertEqual(order, ["publish", "_stop_workers"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "_stop_workers"])
 
     def test_peer_no_restart_publishes_before_stopping_the_workers(self):
         agent = _healthy_agent(
@@ -849,7 +850,7 @@ class TestCycleEndReportPublishedBeforeTheJobEnds(unittest.TestCase):
             no_restart_reason=RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
         )
         order = self._run(agent, WorkerState.HEALTHY)
-        self.assertEqual(order, ["publish", "_stop_workers"])
+        self.assertEqual(order, ["nico.request_shutdown", "publish", "_stop_workers"])
 
     def _published_end_reason(self, no_restart_reason):
         """The end reason of the end report a healthy launcher publishes when a peer, or
@@ -1450,6 +1451,7 @@ def test_non_host_launcher_routes_logs_to_rendezvous_host_and_skips_host_service
     assert "is_host" not in config.rdzv_configs
     assert "attribution_endpoint" not in config.rdzv_configs
     assert config.logs_specs.grpc_server_address == "control.host:50051"
+    assert config.nico_manager is None
 
 
 def test_same_node_external_control_honors_is_host_false(tmp_path):
@@ -1658,6 +1660,7 @@ def _make_launch_agent_config(**overrides):
         max_restarts=1,
         monitor_interval=1,
         logs_specs=SimpleNamespace(root_log_dir="/tmp/logs"),
+        nico_manager=None,
         metrics_cfg={},
         start_method="spawn",
         log_line_prefix_template=None,
@@ -1917,6 +1920,66 @@ def test_launch_agent_success_result_returns_values_and_gracefully_shuts_down():
     assert result == {0: "ok"}
     rdzv_handler.shutdown.assert_called_once_with()
     rdzv_handler.shutdown_due_to_failure.assert_not_called()
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_nico_shutdown_precedes_worker_shutdown_on_signal(sig):
+    agent = MagicMock()
+    agent._invoke_run.side_effect = launcher.SignalException("shutdown", sigval=sig)
+    order = []
+    agent._nico_manager.request_shutdown.side_effect = lambda: order.append("nico")
+    agent._shutdown.side_effect = lambda *args, **kwargs: order.append("workers")
+    with patch.object(launcher, "telemetry"), pytest.raises(launcher.SignalException):
+        launcher.LocalElasticAgent.run(agent)
+    assert order == ["nico", "workers"]
+    agent._shutdown.assert_called_once_with(sig, timeout=agent._term_timeout)
+
+
+@pytest.mark.parametrize("control_host_agent", [False, True])
+def test_nico_stays_open_during_existing_final_store_wait(control_host_agent):
+    from types import SimpleNamespace
+
+    from torch.distributed.elastic.agent.server.api import RunResult, WorkerState
+
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+
+    rdzv_handler = MagicMock()
+    rdzv_handler._attribution_service = None
+    spec = SimpleNamespace(rdzv_handler=rdzv_handler)
+    agent = MagicMock()
+    agent.run.return_value = RunResult(state=WorkerState.SUCCEEDED, return_values={0: "ok"})
+    agent._rdzv_handler = rdzv_handler
+    logs = _pipe_logs_specs()
+    logs.root_log_dir = "/tmp/logs"
+    manager = MagicMock()
+    config = _make_launch_agent_config(
+        logs_specs=logs, is_control_host_agent=control_host_agent, nico_manager=manager
+    )
+    order = []
+    manager.request_shutdown.side_effect = lambda: order.append("shutdown")
+    logs.cleanup.side_effect = lambda: order.append("cleanup")
+
+    def existing_wait(seconds):
+        assert seconds == 3.0
+        manager.request_shutdown.assert_not_called()
+        order.append("existing_wait")
+
+    with (
+        patch.object(launcher, "_get_addr_and_port", return_value=("host", 29500)),
+        patch.object(launcher, "_is_store_host", return_value=True),
+        patch.object(launcher, "WorkerSpec", return_value=spec),
+        patch.object(launcher.rdzv_registry, "get_rendezvous_handler", return_value=rdzv_handler),
+        patch.object(launcher, "LocalElasticAgent", return_value=agent) as create_agent,
+        patch.object(launcher.metrics, "initialize_metrics"),
+        patch.object(launcher.events, "record"),
+        patch.object(launcher.time, "sleep", side_effect=existing_wait),
+    ):
+        assert launcher.launch_agent(config, "train.py", []) == {0: "ok"}
+
+    expected = ["existing_wait", "shutdown"] + ([] if control_host_agent else ["cleanup"])
+    assert order == expected
+    manager.request_shutdown.assert_called_once_with()
+    assert create_agent.call_args.kwargs["nico_manager"] is manager
 
 
 def test_launch_agent_success_result_shuts_down_when_event_construction_fails():
@@ -2712,6 +2775,7 @@ class TestPublishCycleEndReport:
         agent._remaining_restarts = 1
         agent._worker_group = MagicMock()
         calls = MagicMock()
+        agent._nico_manager = calls.nico
         agent._open_rendezvous_for_restart = calls.open_rendezvous
         agent._publish_cycle_end_report = calls.publish
         agent._restart_workers = calls.restart
