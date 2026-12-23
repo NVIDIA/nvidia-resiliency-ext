@@ -17,6 +17,19 @@ manually.
 
 The public API is re-exported from `nvidia_resiliency_ext.attribution` (see package `__init__.py`).
 
+## NVRx Node Collector
+
+NICO (Node Information Collector) is the opt-in NVRx Node Collector for attribution.
+
+- [`fault_tolerance/nico_manager.py`](../fault_tolerance/nico_manager.py): launcher hooks, child process, receiver and writer handoff.
+- `nico.py`: collector event loop, cycle rotation and one data packet per poll.
+- `nico_format.py`: hostname and UTC prefixes, line truncation and packet batching.
+- `kernel_reader.py`: read-only `/dev/kmsg` stream and cursor. If unavailable, only NICO exits.
+
+The launcher supplies cycle notifications and the existing gRPC log writer.
+It remains independent of AttrSvc availability and adds no health/decision policy.
+See [NICO](../../../docs/source/attribution/features/nico.md) for configuration, lifecycle and coverage limits.
+
 ## Restart agent
 
 The experimental restart agent lives in

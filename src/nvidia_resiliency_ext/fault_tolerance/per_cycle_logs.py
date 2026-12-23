@@ -1681,6 +1681,15 @@ class PipeBasedLogsSpecs(LogsSpecs):
         ext = os.path.splitext(self._base_log_file)[1] or ".log"
         return f"{base_without_ext}_cycle{cycle_index}{ext}"
 
+    def log_queue_depth(self):
+        return self._reader_thread._write_queue.qsize()
+
+    def enqueue_log(self, path, data):
+        if self._reader_thread._shutdown_requested:
+            return False
+        self._reader_thread._write_queue.put_nowait((path, data))
+        return True
+
     def cleanup(self):
         """
         Gracefully shut down the reader thread.
