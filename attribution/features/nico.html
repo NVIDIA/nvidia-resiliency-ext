@@ -1,0 +1,471 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NVRx Node Collector &mdash; nvidia-resiliency-ext 0.7.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=5a057da9"></script>
+      <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="Attribution Feature Requirements Template" href="requirements-template.html" />
+    <link rel="prev" title="Restart Agent" href="restart-agent.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            nvidia-resiliency-ext
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Documentation contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../release-notes.html">Release Notes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../fault_tolerance/index.html">InJob restart</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../checkpointing/async/index.html">Async Checkpointing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../checkpointing/local/index.html">Local Checkpointing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../straggler_det/index.html">Straggler Detection</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="../index.html">Failure Attribution</a><ul class="current">
+<li class="toctree-l2 current"><a class="reference internal" href="index.html">Attribution Feature Requirements</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="progressive-ft-launcher-attribution.html">Progressive FT Launcher Attribution</a></li>
+<li class="toctree-l3"><a class="reference internal" href="restart-agent.html">Restart Agent</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">NVRx Node Collector</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#container-access-to-dev-kmsg">Container access to /dev/kmsg</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#test-only-polling">Test-only polling</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#logging-architecture">Logging Architecture</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#lifecycle-and-evidence">Lifecycle and Evidence</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#log-format">Log format</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#local-socket-protocol">Local socket protocol</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#limits">Limits</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="requirements-template.html">Attribution Feature Requirements Template</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../../shared_utils/index.html">Shared Utilities</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">nvidia-resiliency-ext</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../index.html">Failure Attribution</a></li>
+          <li class="breadcrumb-item"><a href="index.html">Attribution Feature Requirements</a></li>
+      <li class="breadcrumb-item active">NVRx Node Collector</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/attribution/features/nico.md.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="nvrx-node-collector">
+<h1>NVRx Node Collector<a class="headerlink" href="#nvrx-node-collector" title="Link to this heading"></a></h1>
+<p>NICO (Node Information Collector) collects new kernel messages from each participating
+node into one collated log file per cycle. It is <strong>disabled by default</strong>.
+It does not invoke HC, run attribution, or exclude nodes.
+The collector is owned by attribution (<code class="docutils literal notranslate"><span class="pre">nvidia_resiliency_ext.attribution.nico</span></code>);
+the launcher supplies cycle notifications. NICO shares the node’s existing log FIFO
+and writer with app and launcher logs.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>ft_launcher<span class="w"> </span>...<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--ft-per-cycle-applog-prefix<span class="o">=</span>/shared/app/train.log<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--ft-nvrx-logfile<span class="o">=</span>/shared/launcher/nvrx.log<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>--ft-enable-node-collector<span class="o">=</span><span class="nb">true</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>train.py
+</pre></div>
+</div>
+<p>Set <code class="docutils literal notranslate"><span class="pre">PET_FT_ENABLE_NODE_COLLECTOR=true</span></code> to enable collection via the environment.
+The command-line flag overrides this environment setting.</p>
+<p>Only kernel messages go to <code class="docutils literal notranslate"><span class="pre">/shared/launcher/nvrx_collector_cycle&lt;N&gt;.log</span></code>.
+A quiet cycle may have no collector file. Set <code class="docutils literal notranslate"><span class="pre">NVRX_LOG_DEBUG=1</span></code> to include
+clean <code class="docutils literal notranslate"><span class="pre">NICO</span> <span class="pre">cycle_stats</span></code> in <code class="docutils literal notranslate"><span class="pre">/shared/launcher/nvrx_agent.log</span></code>. Application logs
+stay in <code class="docutils literal notranslate"><span class="pre">/shared/app</span></code>.
+Collection requires <code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code>; it never falls back to the app directory.
+That launcher-log option also enables the existing gRPC funnel unless explicitly
+disabled. HC and AttrSvc do not implicitly enable collection.
+NICO polls every two seconds. Multi-node collection requires the
+existing gRPC log funnel. Standalone development uses the existing local file writer.</p>
+<section id="container-access-to-dev-kmsg">
+<h2>Container access to /dev/kmsg<a class="headerlink" href="#container-access-to-dev-kmsg" title="Link to this heading"></a></h2>
+<p>The workload container must expose the host’s <code class="docutils literal notranslate"><span class="pre">/dev/kmsg</span></code> and allow the launcher
+user to open it read-only. If the host sets
+<a class="reference external" href="https://docs.kernel.org/admin-guide/sysctl/kernel.html#dmesg-restrict"><code class="docutils literal notranslate"><span class="pre">kernel.dmesg_restrict=1</span></code></a>,
+the process also needs <code class="docutils literal notranslate"><span class="pre">CAP_SYSLOG</span></code> in the host’s initial user namespace.</p>
+<p>Run this check on a compute node inside the workload container as the same user
+that runs <code class="docutils literal notranslate"><span class="pre">ft_launcher</span></code>. It opens a private cursor and seeks to the end, just as
+NICO does at startup, without reading or printing kernel messages.</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>-<span class="w"> </span><span class="s">&lt;&lt;'PY'</span>
+<span class="s">import os</span>
+
+<span class="s">fd = os.open("/dev/kmsg", os.O_RDONLY | os.O_NONBLOCK)</span>
+<span class="s">try:</span>
+<span class="s">    os.lseek(fd, 0, os.SEEK_END)</span>
+<span class="s">finally:</span>
+<span class="s">    os.close(fd)</span>
+<span class="s">print("NICO access OK")</span>
+<span class="s">PY</span>
+</pre></div>
+</div>
+<p>If the check fails, ask the cluster administrator to verify device visibility
+and permissions for the workload.
+If the device is missing, denied, or fails during collection, NICO reports
+<code class="docutils literal notranslate"><span class="pre">collection_unavailable</span></code> and exits normally. It never falls back to <code class="docutils literal notranslate"><span class="pre">dmesg</span></code> snapshots or
+changes host permissions. Training and recovery continue.</p>
+</section>
+<section id="test-only-polling">
+<h2>Test-only polling<a class="headerlink" href="#test-only-polling" title="Link to this heading"></a></h2>
+<p>On dev nodes without <code class="docutils literal notranslate"><span class="pre">/dev/kmsg</span></code>, run
+<code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">tests/fault_tolerance/func/nico_sigterm_smoke.py</span> <span class="pre">--test-polling</span> <span class="pre">--output</span> <span class="pre">&lt;new-directory&gt;</span></code>
+from a source checkout. Only the test harness selects the
+<a class="reference external" href="https://github.com/NVIDIA/nvidia-resiliency-ext/blob/main/tests/attribution/unit/kernel_polling.py">dmesg reader</a>; there is no production
+launcher flag or environment switch for it.</p>
+</section>
+<section id="logging-architecture">
+<h2>Logging Architecture<a class="headerlink" href="#logging-architecture" title="Link to this heading"></a></h2>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>Control records --------------------------+
+App and launcher pipes -&gt; shared FIFO ----+--&gt; gRPC writer --&gt; existing leaf/root
+NICO UDS -&gt; NicoManager ------^
+</pre></div>
+</div>
+<p>Control records keep their existing priority. All log chunks use FIFO order,
+with separate destination paths. There is no NICO-specific scheduler, writer,
+connection, stream, server or worker budget. A stalled writer, transport or
+storage path can delay all logs, including in standalone mode.</p>
+</section>
+<section id="lifecycle-and-evidence">
+<h2>Lifecycle and Evidence<a class="headerlink" href="#lifecycle-and-evidence" title="Link to this heading"></a></h2>
+<p><strong>Cycle boundary:</strong> The launcher notifies NICO just before starting local workers,
+not when the previous workers exit. On a restart, the cycle N log therefore
+includes kernel messages from cycle N teardown and from health checks (HC) and
+rendezvous for cycle N+1. Look in the cycle N file when investigating a failure
+that prevented cycle N+1 from starting.</p>
+<ul class="simple">
+<li><p>One separate collector process per enabled launcher, started asynchronously;
+streaming reuses one file descriptor across cycles, without a follower process.
+No collector process or collector file when disabled.</p></li>
+<li><p>At startup the collector skips existing history by seeking its private cursor
+to the end of the kernel ring. It does not clear the ring or block workers.</p></li>
+<li><p>On a new cycle notification, NICO performs one final poll for the old
+cycle and sends its stats before tagging new batches with the new ID.
+The launcher routes each batch by that ID, including delayed batches.
+This boundary reflects collection order, not the exact time of the kernel event.</p></li>
+<li><p><strong>Standby limitation:</strong> Only launchers starting workers notify NICO. If a
+previously active node goes on standby, its collector can keep writing to
+the last active cycle’s file until the node rejoins or the launcher exits.
+For attribution, check node membership and event times against the cycle
+timeline. The filename alone does not establish when the node was active.</p></li>
+<li><p>On a terminal decision, the launcher requests NICO shutdown before publishing
+the final cycle report and stopping workers or entering the exit barrier.
+Regular restarts keep NICO running. A termination signal also requests shutdown
+before worker teardown. In either case, SIGTERM starts the collector’s
+three-second grace period. No shutdown IPC command or
+three-second launcher wait is needed. Direct SIGTERM starts the same deadline;
+a signal wakeup interrupts even a long poll interval. Repeated signals
+do not extend the deadline.</p></li>
+<li><p>NICO does not acknowledge cycle starts. When the next cycle starts, it sends
+a standalone <code class="docutils literal notranslate"><span class="pre">cycle_stats</span></code> for the previous cycle, even if it was quiet.
+SIGTERM grace expiry or permanent reader failure triggers the same report
+for the final cycle.</p></li>
+<li><p>Final launcher cleanup repeats the shutdown request as an idempotent fallback.
+The receiver manages collector cleanup independently
+of the shared log writer. The launcher does not wait for either the final
+poll or stats before closing its logs.</p></li>
+</ul>
+</section>
+<section id="log-format">
+<h2>Log format<a class="headerlink" href="#log-format" title="Link to this heading"></a></h2>
+<p>Kernel messages are text, one line per message. NICO prepends its hostname
+and estimated UTC to the original timestamped line. NICO converts
+boot-relative kernel timestamps to UTC using the node’s wall-clock minus monotonic
+offset sampled at cycle start. Timestamps represent event time, not collection time.
+The kernel message clock can drift from the monotonic clock. Wall-clock steps during a
+cycle can also skew UTC. Use the preserved kernel timestamp for local analysis.</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>[nvl72d001-T01] [2026-12-17T18:42:31.678000Z] [1234567.123456] [seq=101] [error] NVRM: Xid ...
+[nvl72d001-T02] [2026-12-17T18:42:31.789000Z] [1234567.234456] [seq=856] [warning] mlx5_core ...
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">seq</span></code> is the original <code class="docutils literal notranslate"><span class="pre">/dev/kmsg</span></code> sequence number. Compare lines from the same
+node within a single collector run. Sequence numbers reset on reboot.
+A jump from 101 to 105 means records 102 through 104 are missing between those
+lines, but does not identify where they were lost.</p>
+<p>The collector file contains no JSON, lifecycle markers, or diagnostics.
+Collection starts asynchronously; workers do not wait for the baseline.</p>
+</section>
+<section id="local-socket-protocol">
+<h2>Local socket protocol<a class="headerlink" href="#local-socket-protocol" title="Link to this heading"></a></h2>
+<p>NICO and the launcher use a Unix datagram socket (<code class="docutils literal notranslate"><span class="pre">SOCK_DGRAM</span></code>). Each send
+is one complete packet, at most 8 KiB in total. No length prefix
+is needed. <strong>Data is plain text; control messages are JSON.</strong></p>
+<section id="data-nico-to-launcher">
+<h3>Data: NICO to launcher<a class="headerlink" href="#data-nico-to-launcher" title="Link to this heading"></a></h3>
+<p>Each data packet starts with one ASCII cycle header followed by one or more
+newline-terminated UTF-8 kernel lines. Example:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>cycleid=42
+[nvl72d001-T01] [2026-12-17T18:42:31.678000Z] [1234567.123456] [seq=101] [error] NVRM: Xid ...
+[nvl72d001-T01] [2026-12-17T18:42:31.789000Z] [1234567.234456] [seq=105] [warning] mlx5_core ...
+</pre></div>
+</div>
+<p>The receiver uses the header to select <code class="docutils literal notranslate"><span class="pre">nvrx_collector_cycle42.log</span></code> and
+account for this batch in cycle 42. The header is stripped before enqueueing
+and excluded from line and byte counts. Routing never waits for stats.</p>
+</section>
+<section id="control-and-diagnostics">
+<h3>Control and diagnostics<a class="headerlink" href="#control-and-diagnostics" title="Link to this heading"></a></h3>
+<p>The launcher sends only the operation and cycle number:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"operation"</span><span class="p">:</span><span class="s2">"start"</span><span class="p">,</span><span class="nt">"cycle"</span><span class="p">:</span><span class="mi">42</span><span class="p">}</span>
+</pre></div>
+</div>
+<p>Only <code class="docutils literal notranslate"><span class="pre">start</span></code> advances the collector cycle. There is no end command. Shutdown uses SIGTERM.</p>
+<p>In the reverse direction, the receiver treats a packet beginning with <code class="docutils literal notranslate"><span class="pre">{</span></code>
+as a flat JSON stats object. Only stats use JSON in this direction.
+These are internal socket messages. The receiver consumes them locally and
+reports the previous cycle in the launcher log, never in the collector file.
+There is no separate shutdown packet. The receiver observes process exit
+and drains queued datagrams until the socket is empty, subject to the shutdown
+deadline. Permanent reader failure triggers immediate final stats with
+<code class="docutils literal notranslate"><span class="pre">collection_unavailable=1</span></code>.</p>
+<p>Collector diagnostics never use separate datagrams. When cycle 43 starts,
+the stats packet for cycle 42 might look like this:</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span><span class="nt">"cycle"</span><span class="p">:</span><span class="mi">42</span><span class="p">,</span><span class="nt">"messages_sent"</span><span class="p">:</span><span class="mi">128</span><span class="p">,</span><span class="nt">"messages_dropped"</span><span class="p">:</span><span class="mi">3</span><span class="p">,</span><span class="nt">"kernel_overrun"</span><span class="p">:</span><span class="mi">2</span><span class="p">}</span>
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">cycle</span></code>, <code class="docutils literal notranslate"><span class="pre">messages_sent</span></code> and <code class="docutils literal notranslate"><span class="pre">messages_dropped</span></code> are always present, even on quiet cycles.
+<code class="docutils literal notranslate"><span class="pre">messages_sent</span></code> counts kernel lines accepted by the local socket, not disk writes.
+<code class="docutils literal notranslate"><span class="pre">messages_dropped</span></code> is a <strong>lower bound</strong>: it counts the record consumed by a
+boundary probe and unsent lines still buffered when the cycle closes. If <code class="docutils literal notranslate"><span class="pre">boundary_drain_limited</span></code> is set
+at rollover or shutdown, NICO may also have skipped unread records in the
+kernel ring. Those records are not counted, even when <code class="docutils literal notranslate"><span class="pre">messages_dropped</span></code> is zero.
+Temporary deferrals and missing stats packets do not count as dropped lines.
+Other counters appear only when nonzero. <code class="docutils literal notranslate"><span class="pre">kernel_overrun</span></code> and
+<code class="docutils literal notranslate"><span class="pre">kernel_sequence_gap</span></code> report reader observations, not a count of lost lines;
+both may describe the same loss. <code class="docutils literal notranslate"><span class="pre">boundary_drain_limited</span></code> means unread records were
+found after the final poll. <code class="docutils literal notranslate"><span class="pre">stream_interrupted</span></code> marks an interrupted stream and
+<code class="docutils literal notranslate"><span class="pre">collection_unavailable</span></code> indicates that collection stopped.
+Launcher-generated failures (such as a failed start notification
+or an absent collector) are warnings in the launcher log.</p>
+<p>All other packets must match the data format. The receiver drops malformed
+batches and rejects future or stale cycle IDs in data and stats. It warns
+at most once per active cycle. <code class="docutils literal notranslate"><span class="pre">uds.invalid_packets</span></code> counts rejections since
+the previous summary; a malformed packet cannot reliably identify its own cycle.</p>
+</section>
+</section>
+<section id="limits">
+<h2>Limits<a class="headerlink" href="#limits" title="Link to this heading"></a></h2>
+<section id="when-evidence-can-be-lost">
+<h3>When evidence can be lost<a class="headerlink" href="#when-evidence-can-be-lost" title="Link to this heading"></a></h3>
+<p>NICO is <strong>best effort</strong>. During normal streaming, backpressure pauses reads
+and leaves unread messages in the kernel ring. Delivery is not guaranteed:</p>
+<ul class="simple">
+<li><p><strong>Next cycle start:</strong> NICO attempts a bounded final drain. If the probe finds
+unread records, it discards the remaining tail and attempts to report
+<code class="docutils literal notranslate"><span class="pre">boundary_drain_limited</span></code>. Batches already in the socket keep their cycle ID.</p></li>
+<li><p><strong>Shutdown:</strong> Final delivery is best effort. FIFO congestion, launcher exit
+or writer closure can prevent the last batch from reaching the file.
+If the launcher closes its socket during a send, NICO exits quietly on
+<code class="docutils literal notranslate"><span class="pre">ECONNREFUSED</span></code>. Other unexpected send errors still reach stderr.</p></li>
+<li><p><strong>Kernel ring overrun:</strong> Sustained backpressure can let the kernel overwrite
+unread messages. NICO reports a detected overrun as <code class="docutils literal notranslate"><span class="pre">kernel_overrun</span></code>.</p></li>
+</ul>
+<p>Stats delivery is best effort. <strong>No reported gap does not prove
+complete coverage.</strong></p>
+</section>
+<section id="reader-and-buffer-limits">
+<h3>Reader and buffer limits<a class="headerlink" href="#reader-and-buffer-limits" title="Link to this heading"></a></h3>
+<p>Each encoded line is limited to 2 KiB including hostname, timestamps, sequence,
+severity and newline. Truncated lines include a <code class="docutils literal notranslate"><span class="pre">[truncated]</span></code> suffix within
+that limit. The formatter counts actual bytes of the header and formatted lines.
+It requests another record while the packet is below 6 KiB (8 KiB minus one maximum line),
+so the next complete line always fits. An empty source ends the batch early.</p>
+<p>Each scheduled poll sends at most one data packet. The fixed two-second interval
+limits scheduled traffic to 4 KiB/s per node (about 11.7 MiB/s across 3,000 nodes).
+Unused capacity does not accumulate. Stats and final polls are separate.</p>
+<p>If the socket is full, NICO retains the packet. Retrying it uses the next
+poll’s data slot without reading ahead. Remaining records stay in the kernel
+ring and can be overwritten. Rollover and shutdown each allow one final poll.
+After that poll, NICO probes the kernel ring with one nonblocking read before
+sending stats. An empty ring needs no seek. If the probe reads a record, NICO
+sets <code class="docutils literal notranslate"><span class="pre">boundary_drain_limited</span></code>, counts that record in <code class="docutils literal notranslate"><span class="pre">messages_dropped</span></code> and
+seeks to the tail. The seek cannot count additional skipped records.
+An overrun during the probe triggers a seek and increments <code class="docutils literal notranslate"><span class="pre">kernel_overrun</span></code>.
+A blocked data packet alone counts as dropped, not as unread kernel data.
+Missing access, collector loss and failed notification
+sends are recorded as coverage gaps, never health verdicts.
+If startup fails, the receiver logs a warning and exits.
+An unexpected launcher hook failure disables NICO and logs one warning directly.
+An unexpected collector exit, even with status zero, marks collection unavailable
+if the final failure report was lost. Uncaught child tracebacks go to the
+launcher’s stderr. The receiver checks for collector exit even when FIFO
+congestion pauses socket reads. It reports an unexpected exit once and
+keeps buffered packets for delivery when space returns, subject to shutdown.
+A failed stream read records <code class="docutils literal notranslate"><span class="pre">stream_interrupted</span></code> followed by
+<code class="docutils literal notranslate"><span class="pre">collection_unavailable</span></code> in the final stats. NICO does not reopen the device or
+spawn a replacement collector for later cycles. The receiver drains the socket
+and exits. Later cycle notifications are ignored without repeating the warning.</p>
+<p>Streaming includes the severity name decoded from the kernel priority.
+Streaming reports kernel overruns (<code class="docutils literal notranslate"><span class="pre">kernel_overrun</span></code>) and discontinuities
+(<code class="docutils literal notranslate"><span class="pre">kernel_sequence_gap</span></code>). After an overrun, NICO retries immediately up to
+three times to read the oldest surviving record before it is overwritten.
+Each successful read resets the retry count. Four consecutive overruns end
+the poll and NICO sends any lines already collected. The boundary probe never
+retries. The message text uses the kernel record’s first line, excluding device metadata.</p>
+<p>Cycle start is a one-way, best-effort notification. A failed send
+produces at most one notification warning per node per
+cycle. A missed start is not replayed; the next cycle tries again.
+If a start is missed, NICO keeps tagging batches with the last cycle it received.
+A successful send does not prove the collector processed it. At DEBUG level,
+a missing cycle summary means coverage is unconfirmed.</p>
+<p>NICO retains <strong>one serialized datagram</strong> and its kernel line count. The slot
+holds either text data (one or more lines) or JSON stats (zero lines).
+The line count is local metadata, not part of the wire format. At rollover,
+NICO makes a final drain attempt and counts any unsent lines as dropped
+before reusing the slot for stats. The next poll retries the exact pending
+bytes before reading more data. If the next boundary supersedes undelivered
+stats, they do not count as dropped kernel messages.
+The launcher reports <code class="docutils literal notranslate"><span class="pre">uds.stats_missing=true</span></code> for observed cycles without stats.
+A quiet cycle whose stats packet is lost leaves no receiver record. This retry covers only the local socket, not
+loss after the receiver accepts a packet.</p>
+<p>Before each socket read, the NICO receiver checks the shared FIFO depth.
+At 32 or more queued chunks it leaves data and stats in the socket and
+rechecks every 100 ms until the FIFO drains below 32 or shutdown expires.
+A full socket defers collector sends. Congestion alone does not reject a
+batch. The threshold is not a capacity limit: app and launcher producers
+can enqueue at any time, including between the check and the NICO enqueue.
+Sustained pressure can still cause ring overruns or loss at rollover or exit.</p>
+</section>
+<section id="launcher-stats">
+<h3>Launcher stats<a class="headerlink" href="#launcher-stats" title="Link to this heading"></a></h3>
+<p>The launcher keeps <code class="docutils literal notranslate"><span class="pre">cycle</span></code> at the top level and groups the other fields under
+<code class="docutils literal notranslate"><span class="pre">nico</span></code> alongside the UDS and writer-queue counts. The receiver sets <code class="docutils literal notranslate"><span class="pre">collected_at</span></code>
+at receipt, not at packet creation. Example payload after the <code class="docutils literal notranslate"><span class="pre">NICO</span> <span class="pre">cycle_stats</span></code> prefix (abridged):</p>
+<div class="highlight-json notranslate"><div class="highlight"><pre><span></span><span class="p">{</span>
+<span class="w">  </span><span class="nt">"node"</span><span class="p">:</span><span class="w"> </span><span class="s2">"nvl72d001-T01"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"cycle"</span><span class="p">:</span><span class="w"> </span><span class="mi">42</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"nico"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"messages_sent"</span><span class="p">:</span><span class="w"> </span><span class="mi">128</span><span class="p">,</span><span class="w"> </span><span class="nt">"messages_dropped"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"uds"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"messages_received"</span><span class="p">:</span><span class="w"> </span><span class="mi">128</span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"writer_queue"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"messages_enqueued"</span><span class="p">:</span><span class="w"> </span><span class="mi">126</span><span class="p">,</span><span class="w"> </span><span class="nt">"messages_dropped"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes_enqueued"</span><span class="p">:</span><span class="w"> </span><span class="mi">32768</span><span class="p">}</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<ul class="simple">
+<li><p><strong>NICO</strong> dropped 3 lines before sending. The launcher received all 128 sent lines.</p></li>
+<li><p><strong>UDS</strong> counts valid, routable text lines, not packets. Missing stats for observed
+cycles set <code class="docutils literal notranslate"><span class="pre">stats_missing</span></code>. Invalid packets are counted separately.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">writer_queue</span></code> counts NICO handoffs to the shared FIFO only. In this
+example it accepted 126 lines and rejected 2 during shutdown.
+Bytes count enqueued UTF-8 text. Enqueue is not confirmation of a disk write.</p></li>
+</ul>
+<p>The launcher logs one summary per observed cycle. If stats never arrive, the
+next cycle or receiver shutdown closes the summary in the launcher log only,
+with <code class="docutils literal notranslate"><span class="pre">nico:</span> <span class="pre">null</span></code> and <code class="docutils literal notranslate"><span class="pre">uds.stats_missing:</span> <span class="pre">true</span></code>.
+Clean summaries use DEBUG. Missing stats, drops, coverage gaps and mismatched
+sent/received counts use INFO. Zero error counters in <code class="docutils literal notranslate"><span class="pre">uds</span></code> and <code class="docutils literal notranslate"><span class="pre">writer_queue</span></code> are omitted.</p>
+<p>If the background grace/exit wait expires,
+shutdown completion is explicitly logged as unconfirmed; cleanup still proceeds.</p>
+<p>With collection enabled, <code class="docutils literal notranslate"><span class="pre">ft_launcher</span></code> manages one <code class="docutils literal notranslate"><span class="pre">NicoManager</span></code> per node.
+<code class="docutils literal notranslate"><span class="pre">PipeBasedLogsSpecs</span></code> exposes FIFO depth and enqueue operations; it does not manage NICO.
+Both normal cleanup and signal-driven shutdown call its idempotent <code class="docutils literal notranslate"><span class="pre">request_shutdown()</span></code>.
+The first <code class="docutils literal notranslate"><span class="pre">start_cycle()</span></code> creates a Unix datagram socket pair and starts one daemon
+receiver thread. The launcher sends each cycle notification directly on its
+non-blocking endpoint. The socket buffers early notifications while the receiver
+spawns the collector. There is no Python command queue or control thread.
+The receiver handles publication, diagnostics, draining and process cleanup.
+The receiver keeps one summary, not a queue of pending cycles. If a newer
+batch arrives before the old summary has stats, it reports the old stats as
+missing. Job and attempt identity come from the launcher log.
+The launcher sends SIGTERM directly without waiting for the receiver. If shutdown
+arrives before spawn, startup is skipped. If it races with process creation,
+the receiver forwards the pending signal as soon as it has a PID. Only one
+forwarding attempt is made. The launcher never waits for the child or joins
+the receiver. Ordinary hook errors disable NICO;
+launcher <code class="docutils literal notranslate"><span class="pre">SignalException</span></code> and other control-flow exceptions still propagate.
+Application-reader cleanup runs independently in <code class="docutils literal notranslate"><span class="pre">finally</span></code>.</p>
+<p>A full socket drops the notification without retrying. Hook, notification and
+SIGTERM forwarding failures log synchronously where they occur. A slow log
+handler can delay these failure paths.
+Reusing a cycle number under the same launcher prefix shares a file. Kernel
+lines do not distinguish attempts with the same cycle number.</p>
+<p>At the end of the three-second grace NICO attempts one final poll and sends
+stats once. The receiver allows another 200 ms for delivery before bounded
+process cleanup. Neither step holds up the launcher. If the shared writer
+closes, the launcher exits, or the socket remains congested, final data and
+stats may be lost. The collector stops if its launcher disappears.</p>
+<p>This feature only collects evidence. Existing HC, AttrSvc lifecycle, attribution
+policy and decision enforcement remain unchanged; downstream attribution can
+consume the collector file separately.</p>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="restart-agent.html" class="btn btn-neutral float-left" title="Restart Agent" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="requirements-template.html" class="btn btn-neutral float-right" title="Attribution Feature Requirements Template" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024, NVIDIA Corporation.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

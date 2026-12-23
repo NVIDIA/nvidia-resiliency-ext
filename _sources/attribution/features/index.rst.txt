@@ -11,4 +11,5 @@ or alongside implementation. Keep implementation details in
 
    progressive-ft-launcher-attribution
    restart-agent
+   nico
    requirements-template
