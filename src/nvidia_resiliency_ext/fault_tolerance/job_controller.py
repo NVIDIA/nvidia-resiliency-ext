@@ -39,6 +39,7 @@ from torch.distributed.elastic.rendezvous.utils import (
 from nvidia_resiliency_ext.fault_tolerance.attribution_manager import AttributionConfig
 from nvidia_resiliency_ext.fault_tolerance.child_process import read_child_args
 from nvidia_resiliency_ext.fault_tolerance.cli_args import parse_min_max_nnodes
+from nvidia_resiliency_ext.fault_tolerance.cluster_setup import configure_cluster
 from nvidia_resiliency_ext.fault_tolerance.config import FaultToleranceConfig
 from nvidia_resiliency_ext.fault_tolerance.cycle_info.grpc_transport import GrpcCycleInfoPublisher
 from nvidia_resiliency_ext.fault_tolerance.cycle_info.queued_publisher import (
@@ -324,6 +325,7 @@ def main() -> None:
     parsed_args = read_child_args()
     if parsed_args is None:
         raise RuntimeError("job-controller must be started by ft_launcher")
+    configure_cluster(parsed_args)
     try:
         result = run(parsed_args)
     except Exception as exc:

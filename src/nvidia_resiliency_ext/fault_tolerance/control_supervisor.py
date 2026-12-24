@@ -20,10 +20,12 @@ import time
 
 import psutil
 
+from ..shared_utils.cluster import DEFAULT_CLUSTER
 from ..shared_utils.log_manager import LogConfig, setup_logger
 from .attribution_manager import DEFAULT_ATTRIBUTION_PORT, AttributionConfig, AttributionManager
 from .child_process import spawn_child, wait_or_kill_child
 from .cli_args import default_rendezvous_timeouts
+from .cluster_setup import cluster_options
 from .config import FaultToleranceConfig
 from .control_logging import ControlLogCapture
 from .cycle_info.analyzer import CycleAnalyzerProcess
@@ -98,6 +100,8 @@ def _start_cycle_analyzer(args, ft_cfg, capture, raise_if_shutdown_requested=Non
             args.ft_cycle_info_job_id if getattr(args, "ft_control_only", False) else None
         ),
         cycle_log_prefix=args.ft_per_cycle_applog_prefix,
+        cluster=getattr(args, "ft_cluster", DEFAULT_CLUSTER),
+        cluster_options=cluster_options(args),
     )
     try:
         analyzer.start(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

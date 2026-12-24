@@ -14,12 +14,8 @@ import inspect
 import json
 import logging
 import os
-import shutil
 import signal
 import socket
-
-# More Info: https://bandit.readthedocs.io/en/latest/blacklists/blacklist_imports.html#b404-import-subprocess
-import subprocess  # nosec B404
 import threading
 import time
 from collections import defaultdict
@@ -52,6 +48,7 @@ except ImportError:
     RendezvousStoreInfo = None
 
 from nvidia_resiliency_ext.shared_utils import semconv
+from nvidia_resiliency_ext.shared_utils.cluster import get_cluster
 from nvidia_resiliency_ext.shared_utils.log_manager import LogConfig
 
 from ..shared_utils.health_check import (
@@ -87,7 +84,6 @@ from .rdzv_utils import (
     round_membership_key,
     shutdown_key,
 )
-from .segment_health_check import get_segment_health_check
 
 # Conditionally import failure injector (only active when NVRX_INJECT_GPU_FAILURE is set)
 if os.environ.get("NVRX_INJECT_GPU_FAILURE"):
@@ -500,74 +496,6 @@ class _StaleRendezvousRoundError(RuntimeError):
         )
 
 
-def _parse_domain_id_from_nvidia_smi() -> str:
-    """Parse domain ID from GPU using nvidia-smi to query ClusterUUID.
-
-    The ClusterUUID serves as the domain identifier.
-    All GPUs in the same NVLink domain share the same ClusterUUID.
-
-    Returns:
-        The ClusterUUID as the domain ID string.
-
-    Raises:
-        RuntimeError: If ClusterUUID cannot be retrieved.
-
-    Example:
-        >>> domain_id = _parse_domain_id_from_nvidia_smi()
-        >>> # domain_id is "abc9829a-d4c8-491c-8da5-ad28fb34876b"
-    """
-    nvidia_smi = shutil.which("nvidia-smi")
-    if not nvidia_smi:
-        raise RuntimeError("nvidia-smi command not found. Ensure NVIDIA drivers are installed.")
-
-    try:
-        # Run nvidia-smi to query ClusterUUID (full path via shutil.which avoids PATH hijack).
-        # More Info: https://bandit.readthedocs.io/en/latest/plugins/b603_subprocess_without_shell_equals_true.html
-        result = subprocess.run(  # nosec B603
-            [nvidia_smi, "-q"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-            shell=False,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"nvidia-smi command failed with return code {result.returncode}. "
-                f"stderr: {result.stderr}"
-            )
-
-        # Parse output to find ClusterUUID
-        cluster_uuid = None
-        for line in result.stdout.split('\n'):
-            if 'ClusterUUID' in line:
-                # Format: "        ClusterUUID                       : abc9829a-d4c8-491c-8da5-ad28fb34876b"
-                parts = line.split(':', 1)
-                if len(parts) == 2:
-                    cluster_uuid = parts[1].strip()
-                    break
-
-        if not cluster_uuid:
-            raise RuntimeError(
-                "ClusterUUID not found in nvidia-smi output. "
-                "This may indicate that GPU fabric (NVLink domain) is not configured on this system. "
-                "ClusterUUID is only available on systems with NVSwitch/NVLink fabrics (e.g., DGX, HGX systems)."
-            )
-
-        log.debug(f"domain_id={cluster_uuid} (nvidia-smi ClusterUUID)")
-        return cluster_uuid
-
-    except FileNotFoundError:
-        raise RuntimeError("nvidia-smi command not found. Ensure NVIDIA drivers are installed.")
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("nvidia-smi command timed out after 10 seconds")
-    except Exception as e:
-        if isinstance(e, RuntimeError):
-            raise
-        raise RuntimeError(f"Failed to query domain ID from nvidia-smi: {e}")
-
-
 class _RendezvousBarrierState:
     """Hold the state of a rendezvous barrier.
 
@@ -719,10 +647,7 @@ class _RendezvousBarrierState:
 
     @staticmethod
     def _current_replacement_group_id() -> Optional[str]:
-        replacement_group_id = os.getenv("NVRX_REPLACEMENT_GROUP_ID")
-        if replacement_group_id is not None:
-            return replacement_group_id
-        return os.getenv("SLURM_ARRAY_TASK_ID")
+        return get_cluster().replacement_group_id()
 
     @staticmethod
     def _pack_unhealthy_replacement_groups(group_ids: Set[str]) -> bytes:
@@ -2064,7 +1989,7 @@ class _RendezvousBarrierState:
                     if self.segment is not None:
                         # Segment is configured - domain_id is required, always use ClusterUUID
                         try:
-                            self._cached_domain_id = _parse_domain_id_from_nvidia_smi()
+                            self._cached_domain_id = get_cluster().domain_id()
                         except Exception as e:
                             raise RuntimeError(
                                 f"Domain ID is required when --ft-segment is specified, but failed to parse: {e}"
@@ -2626,7 +2551,9 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
         self._storage_path_checker = (
             StoragePathHealthCheck(storage_healthcheck_paths) if storage_healthcheck_paths else None
         )
-        self._segment_health_checker = get_segment_health_check(settings.segment_health_check_dir)
+        self._scheduler_health_checker = get_cluster().scheduler_health_checker(
+            settings.segment_health_check_dir
+        )
 
         # Attribution service client (optional, only on master node)
         if is_store_host and attribution_endpoint:
@@ -2766,11 +2693,11 @@ class FtRendezvousBarrierHandler(RendezvousHandler):
         msg = f"Checking health status of {self._this_node}."
         self._record(message=msg)
 
-        if self._segment_health_checker is not None:
+        if self._scheduler_health_checker is not None:
             self._run_health_check(
-                self._segment_health_checker,
-                "Segment health check",
-                "The current Slurm array task segment is excluded by scheduler state.",
+                self._scheduler_health_checker,
+                "Scheduler health check",
+                "This node or segment is excluded by scheduler state.",
             )
 
         # Perform GPU health check
@@ -3139,16 +3066,7 @@ def _get_replacement_group_size(params: RendezvousParameters) -> Optional[int]:
     if replacement_group_size is not None:
         return replacement_group_size
 
-    if not is_slurm_job_array():
-        return None
-
-    nnodes_per_group = os.getenv("SLURM_NNODES", os.getenv("SLURM_JOB_NUM_NODES"))
-    if nnodes_per_group is None:
-        raise RuntimeError(
-            "SLURM_ARRAY_TASK_ID is set but SLURM_NNODES/SLURM_JOB_NUM_NODES is not "
-            "defined. Cannot derive replacement_group_size for SLURM job-array rendezvous."
-        )
-    return int(nnodes_per_group)
+    return get_cluster().replacement_group_size()
 
 
 def create_handler(

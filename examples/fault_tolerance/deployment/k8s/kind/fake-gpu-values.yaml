@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Four simulated GPUs per labelled worker.
+topology:
+  nodePools:
+    gpu-pool:
+      gpuProduct: NVIDIA-GB200
+      gpuCount: 4
+      gpuMemory: 196608
+  nodePoolLabelKey: run.ai/simulated-gpu-node-pool

@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Levels run from the broadest domain to the narrowest.
+apiVersion: kai.scheduler/v1alpha1
+kind: Topology
+metadata:
+  name: nvrx-topology
+spec:
+  levels:
+    - nodeLabel: fabric.topograph.run/tier-2
+    - nodeLabel: fabric.topograph.run/tier-1
+    - nodeLabel: fabric.topograph.run/tier-0
+    - nodeLabel: nvidia.com/gpu.clique
+    - nodeLabel: kubernetes.io/hostname
