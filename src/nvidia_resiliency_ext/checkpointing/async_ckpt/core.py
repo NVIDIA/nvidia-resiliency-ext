@@ -36,7 +36,7 @@ from torch import multiprocessing as mp
 
 from nvidia_resiliency_ext.shared_utils import semconv, telemetry
 
-from ..utils import _disable_gc, debug_time
+from ..utils import _close_on_delete, _disable_gc, debug_time
 
 logger = logging.getLogger(__name__)
 
@@ -695,7 +695,7 @@ class PersistentAsyncCaller(AsyncCaller):
             self.process = None
 
     def __del__(self):
-        self.close()
+        _close_on_delete(self)
 
     def _debug_is_async_process_running(self):
         """Utility for unit test purpose to validate expected state of the async process that performs async CP."""
@@ -1105,8 +1105,7 @@ class AsyncCallsQueue(metaclass=ObjectTracker):
         self.persistent_caller = None
 
     def __del__(self):
-        """Ensure clean closure of AsyncCallsQueue at object deletion"""
-        self.close()
+        _close_on_delete(self)
 
 
 def abort_nvrx_checkpoint():
