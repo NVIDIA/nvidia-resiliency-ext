@@ -52,6 +52,10 @@ node, and the cycle analyzer writes the job-wide summary to the record's
   sections). In a cycle where some launchers completed before the end
   was observed elsewhere, ``first_detected_nodes`` come after them in the list, and on
   jobs with more than 256 launchers can be left out of it.
+  A launcher that followed a peer's restart but then found no progress itself, and so
+  stopped recovery, is listed with ``CycleEndReasonWorkerTerminatedDueToNoProgress``.
+  This can only happen in the last cycle, as that decision ends recovery. Its detection
+  time is when it saw the peer's restart.
 
 The end reasons are ``CycleEndReasonWorkerCompleted``, ``CycleEndReasonWorkerFailed``,
 ``CycleEndReasonWorkerTerminatedDueToPeer``,
@@ -152,8 +156,14 @@ for diagnosis without complicating the scheduler contract. With cycle end report
 enabled, the last cycle's record also names it. After an attribution stop, every
 launcher reports ``CycleEndReasonWorkerTerminatedByAttribution``, including when the
 job-controller latched the verdict. After a no-progress stop, the launchers that
-found no progress report ``CycleEndReasonWorkerTerminatedDueToNoProgress`` and the
-others ``CycleEndReasonWorkerTerminatedDueToPeer``.
+found no progress report ``CycleEndReasonWorkerTerminatedDueToNoProgress``, whether
+they observed the failure or followed a peer's restart, and those that only followed
+another launcher's no-progress stop report ``CycleEndReasonWorkerTerminatedDueToPeer``.
+Each launcher counts only the cycles it ran workers in, so a hot spare that took over
+after a failure has a lower count. When it observes the next failure it can request a
+restart, and a peer that reaches the limit while following that restart stops recovery
+instead: the record then lists the peer's no-progress report alongside the failure (see
+``launcher_end_reports`` above).
 
 Running out of restarts is deliberately *not* one of these cases. Exhausting
 ``--max-restarts`` means this launcher used up its retry budget, not that the job is
