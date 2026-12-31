@@ -16,6 +16,7 @@
 import gc
 import logging
 from contextlib import contextmanager
+from sys import is_finalizing
 from time import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar, Union
 
@@ -97,6 +98,14 @@ def preload_tensors(state_dict: Dict, non_blocking=True):
 
     state_dict = dict_list_map_outplace(preload_tensor, state_dict)
     return state_dict
+
+
+def _close_on_delete(resource: Any) -> None:
+    """Close an async checkpoint resource while the interpreter is still running."""
+    # Sending DONE to an unused warmup worker starts a queue feeder thread.
+    # Python disallows starting threads during interpreter shutdown.
+    if not is_finalizing():
+        resource.close()
 
 
 @contextmanager

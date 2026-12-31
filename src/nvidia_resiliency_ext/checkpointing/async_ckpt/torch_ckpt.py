@@ -23,7 +23,7 @@ import logging
 
 import torch
 
-from ..utils import preload_tensors, wrap_for_async
+from ..utils import _close_on_delete, preload_tensors, wrap_for_async
 from .core import AsyncCallsQueue, AsyncRequest
 
 logger = logging.getLogger(__name__)
@@ -93,4 +93,4 @@ class TorchAsyncCheckpoint(object):
             self._async_calls_queue.close()
 
     def __del__(self):
-        self.close()
+        _close_on_delete(self)
