@@ -1034,6 +1034,14 @@ class CollectiveAnalyzer(NVRxAttribution):
 
 
 def main():
+    level = (
+        logging.DEBUG if os.getenv('FR_DEBUG', '').lower() in ('1', 'true', 'yes') else logging.INFO
+    )
+    if not logging.root.handlers:
+        logging.basicConfig(level=level)
+    else:
+        logging.getLogger("nvidia_resiliency_ext").setLevel(level)
+
     parser = argparse.ArgumentParser(
         description='Analyze collective operations across PyTorch Flight Recorder dump files.'
     )
@@ -1074,11 +1082,4 @@ def main():
 
 
 if __name__ == "__main__":
-    _fr_cli_level = (
-        logging.DEBUG if os.getenv('FR_DEBUG', '').lower() in ('1', 'true', 'yes') else logging.INFO
-    )
-    if not logging.root.handlers:
-        logging.basicConfig(level=_fr_cli_level)
-    else:
-        logging.getLogger("nvidia_resiliency_ext").setLevel(_fr_cli_level)
     main()

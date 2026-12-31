@@ -1,13 +1,16 @@
 import asyncio
+import runpy
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # Add the src directory to the path to import the fr_attribution module
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "src"))
 
 from fr_attribution_test_utils import FRAttributionOutputParser
 
+from nvidia_resiliency_ext import skills
 from nvidia_resiliency_ext.attribution.trace_analyzer.fr_attribution import CollectiveAnalyzer
 
 
@@ -160,14 +163,12 @@ class TestFRAttribution(unittest.TestCase):
                 self.assertGreater(len(dump_files), 0, f"No _dump files found in {trace_dir_name}")
 
     def test_fr_attribution_command_line_interface(self):
-        """Test the command line interface of fr_attribution.py."""
-        # Test that the script can be imported and run
-        try:
-            from nvidia_resiliency_ext.attribution.trace_analyzer.fr_attribution import main
-
-            self.assertTrue(callable(main))
-        except ImportError as e:
-            self.fail(f"Failed to import fr_attribution main function: {e}")
+        """The bundled skill must survive packaging and run as a script."""
+        script = Path(skills.__file__).parent / "nvrx-attr/fr-analysis/scripts/fr_attribution.py"
+        self.assertFalse(script.is_symlink(), "Poetry omits the symlink from the sdist")
+        with patch("nvidia_resiliency_ext.attribution.trace_analyzer.fr_attribution.main") as main:
+            runpy.run_path(str(script), run_name="__main__")
+        main.assert_called_once_with()
 
     def test_collective_analyzer_initialization(self):
         """Test that CollectiveAnalyzer can be initialized with different configurations."""
