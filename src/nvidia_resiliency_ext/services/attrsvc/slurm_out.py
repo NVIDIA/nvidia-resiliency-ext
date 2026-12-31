@@ -3,8 +3,9 @@
 
 """Reaching the batch output slurm writes beside a run's application log.
 
-Reading it poses two problems that have nothing to do with which marker is
-being looked for: finding the files that belong to this job rather than to
+Two probes read this directory for different markers - the OOM killer's
+record, and the scheduler's own cancellation. Reading it poses two problems
+that have nothing to do with which marker is being looked for: finding the files that belong to this job rather than to
 every other job sharing the directory, and placing what they hold in the
 cycle the application log under analysis covers. Both are solved here, once,
 so that a probe is only the pattern it looks for.

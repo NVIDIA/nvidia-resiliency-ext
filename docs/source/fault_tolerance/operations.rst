@@ -38,8 +38,12 @@ node, and the cycle analyzer writes the job-wide summary to the record's
   completed, otherwise the end reason of the first launcher that observed the end (its
   workers failed or were stopped). It is concluded from every report received, including
   those ``launcher_end_reports`` leaves out.
-* ``first_detected_timestamp`` and ``first_detected_nodes``: when, and on which
-  nodes (Slurm range format), the end was first observed.
+* ``first_detected_timestamp`` and ``first_detected_nodes``: when, and by which
+  launchers, the end was first observed. ``first_detected_nodes`` lists their
+  ``node_id`` values in Slurm range format (e.g. ``node[001-002]``). When
+  ``NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE`` is set they keep the ``_<pid>`` suffix
+  (e.g. ``node001_[1234,5678]``), so they name launchers rather than the hosts of
+  ``active_nodes``.
 * ``launcher_end_reports``: the reports of the 256 earliest launchers, sorted by
   detection time, leaving out launchers that only followed a peer's restart. Each has
   ``node_id`` (the short host name, as in ``active_nodes``, with ``_<pid>`` appended when

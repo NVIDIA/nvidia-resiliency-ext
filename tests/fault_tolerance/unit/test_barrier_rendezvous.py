@@ -67,6 +67,7 @@ from nvidia_resiliency_ext.fault_tolerance.ft_rendezvous_barrier import (
 from nvidia_resiliency_ext.fault_tolerance.rdzv_utils import (
     RoundMembership,
     parse_round_membership,
+    round_done_key,
     round_membership_key,
 )
 from nvidia_resiliency_ext.fault_tolerance.segment_health_check import SegmentHealthCheck
@@ -1044,6 +1045,8 @@ class Step2CompletionTest(BaseRendezvousTest):
             join_timeout_seconds=TEST_JOIN_TIMEOUT_SECS,
         )
         state._round = 1
+        # A failed launcher opened round 1, which already woke every launcher.
+        self.store.set(state.round_done_key, "0".encode("utf-8"))
         state._attribution_service = MagicMock()
         state._attribution_service.stop_requested.return_value = True
 
@@ -1060,6 +1063,8 @@ class Step2CompletionTest(BaseRendezvousTest):
             state.get_shutdown_reason(),
             ft_rendezvous_barrier_module.RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
         )
+        # Its participants read the shutdown key: no round after it is opened.
+        self.assertFalse(self.store.check([round_done_key(self.run_id, 2)]))
 
     def test_step2_waits_for_complete_replacement_group_before_segment_check(self):
         """Raw participants may satisfy segment while complete replacement groups do not."""
@@ -1598,6 +1603,53 @@ class GroupRankAssignmentTest(TestCase):
         )
         return state
 
+    def _stop_while_cycle_0_runs(self, stop_requested):
+        """Close round 0 as the control host, then have it consume an attribution STOP
+        while cycle 0 runs; returns the control state and a launcher running cycle 0."""
+        state = self._close_round_as_control_host(
+            _NodeDesc("node_a", 100, 0), _NodeDesc("node_b", 101, 0)
+        )
+        state._attribution_service = MagicMock()
+        state._attribution_service.stop_requested.side_effect = stop_requested
+        launcher = _RendezvousBarrierState(
+            store=self.store,
+            run_id=self.run_id,
+            is_store_host=False,
+            join_timeout_seconds=TEST_JOIN_TIMEOUT_SECS,
+        )
+        self.assertFalse(launcher.is_next_round_open())
+
+        with self.assertRaises(RendezvousGracefulExitError):
+            state.close_current_round_as_host(
+                _NodeDesc("control", 10, 0),
+                min_nodes=2,
+                max_nodes=2,
+                segment_check_interval=_test_segment_check_interval(),
+            )
+        self.assertEqual(
+            launcher.get_shutdown_reason(),
+            ft_rendezvous_barrier_module.RDZV_SHUTDOWN_REASON_ATTRIBUTION_STOP,
+        )
+        return state, launcher
+
+    def test_control_host_stop_ahead_of_running_cycle_wakes_its_launchers(self):
+        """While a cycle runs, the control host's per-round scan is one round ahead of it.
+        A STOP consumed there opens the round the running launchers poll, not the next."""
+        # No verdict on the first pass, which moves the control host to round 1.
+        state, launcher = self._stop_while_cycle_0_runs([False, True])
+
+        self.assertEqual(state._round, 1)
+        self.assertTrue(launcher.is_next_round_open())
+        self.assertFalse(self.store.check([round_done_key(self.run_id, 2)]))
+
+    def test_control_host_stop_level_with_running_cycle_wakes_its_launchers(self):
+        """A STOP consumed before the per-round scan ran opens the same round."""
+        state, launcher = self._stop_while_cycle_0_runs([True])
+
+        self.assertEqual(state._round, 0)
+        self.assertTrue(launcher.is_next_round_open())
+        self.assertFalse(self.store.check([round_done_key(self.run_id, 2)]))
+
     def test_round_membership_allows_launchers_sharing_a_node(self):
         """Simulation runs several launchers on one node; the membership keeps both."""
         with patch.dict(os.environ, {"NVRX_ENABLE_MULTI_LAUNCHERS_PER_NODE": "1"}):
@@ -1844,6 +1896,8 @@ class GroupRankAssignmentTest(TestCase):
             is_store_host=False,
             join_timeout_seconds=TEST_JOIN_TIMEOUT_SECS,
         )
+        # A launcher opens the next round only once the round it ran in was closed.
+        self.store.set(state.round_done_key, b"1")
 
         state.open_rendezvous()
 

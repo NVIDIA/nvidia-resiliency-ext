@@ -297,6 +297,18 @@ _STAMP_RES = (
         r"\[(?P<mon>[A-Z][a-z]{2}) +(?P<d>\d{1,2}) "
         r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})(?:\.(?P<f>\d+))?"
     ),
+    # "CANCELLED AT 2026-11-22T17:18:27" - slurm's own marker. It carries
+    # neither a bracket nor a fractional part, so none of the shapes above
+    # reach it, and on a line that slurmstepd did not also prefix with its
+    # own stamp the cancellation had no readable time at all. Unplaced, it
+    # sorted after every line in the log, so a stop from outside could not
+    # be seen to precede the teardown it caused. Anchored to the marker
+    # rather than matching a bare date, which would read any date on the
+    # line - a path, a run name - as the moment it was written.
+    re.compile(
+        r"CANCELLED AT (?P<y>\d{4})-(?P<mo>\d{2})-(?P<d>\d{2})[ T]"
+        r"(?P<h>\d{2}):(?P<mi>\d{2}):(?P<s>\d{2})"
+    ),
 )
 
 _MONTH_NAMES = {
@@ -520,6 +532,21 @@ def collect(log_path: str, probes: Sequence[Probe]) -> tuple[SourceLine, ...]:
             continue
         if found is None:
             continue
+        # What the probe found, said once before its lines. Before the
+        # streams were separated this introduced the block spliced into the
+        # log, and the separation left it set by every probe and read by
+        # nothing: the rows arrived as bare text from an unfamiliar file,
+        # with no statement of what kind of thing they are. Carried as a
+        # statement about the source rather than a line in it, which is what
+        # a source_line of None means.
+        if found.heading and found.lines:
+            collected.append(
+                SourceLine(
+                    source=found.lines[0].origin,
+                    source_line=None,
+                    text=found.heading,
+                )
+            )
         for line in found.lines:
             collected.append(
                 SourceLine(

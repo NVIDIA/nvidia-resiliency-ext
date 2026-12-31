@@ -1569,11 +1569,21 @@ class NodeHealthCheck:
                             "ignoring health check result"
                         )
                         return True
-                    if failed_checks:
-                        logger.warning(
-                            f"Node health check failed: fail_count={result.get('fail_count')}, "
-                            f"failed_checks={failed_checks}"
+                    # DCA may report no-drain failures separately from the actionable verdict.
+                    ignored = result.get("failed_checks_ignored")
+                    ignored_detail = result.get("failed_detail_ignored")
+                    if ignored or ignored_detail:
+                        logger.debug(
+                            "Node health check ignored: failed_checks_ignored=%r, "
+                            "failed_detail_ignored=%r",
+                            ignored,
+                            ignored_detail,
                         )
+                    if failed_checks:
+                        message = f"Node health check failed: failed_checks={failed_checks!r}"
+                        if result.get("failed_detail"):
+                            message += f", failed_detail={result['failed_detail']!r}"
+                        logger.warning(message)
                         return False
                 except (json.JSONDecodeError, TypeError) as e:
                     logger.warning(f"Node health check: failed to parse JSON output: {e}")

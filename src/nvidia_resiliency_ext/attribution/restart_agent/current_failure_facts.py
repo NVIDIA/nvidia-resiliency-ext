@@ -81,6 +81,10 @@ def build_attempt_failure_facts(
         observation_fingerprint_source=observation_fingerprint_source,
         fault_outcome=selected.fault_outcome if selected is not None else None,
         primary_line=primary.line if primary is not None else None,
+        primary_source=getattr(primary, "source", None) if primary is not None else None,
+        primary_source_line=(
+            getattr(primary, "source_line", None) if primary is not None else None
+        ),
         selected_observation_line=(
             selected_observation.line if selected_observation is not None else None
         ),
