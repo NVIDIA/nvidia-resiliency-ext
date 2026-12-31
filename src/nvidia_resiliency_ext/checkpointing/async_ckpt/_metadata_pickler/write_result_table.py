@@ -298,8 +298,8 @@ def _bad(what: str) -> ValueError:
 def decode(buf) -> WriteResultTable:
     """The table in buf (bytes, or a uint8 array possibly padded at the end), without copying.
 
-    Rejects with ValueError the same malformed tables as the native writer (native_src/native.cpp)
-    does; see the module docstring for the one exception, invalid UTF-8.
+    Rejects the same malformed tables as the native writer with ValueError.
+    The module docstring describes the one exception for invalid UTF-8.
     """
     raw = np.frombuffer(buf, dtype=np.uint8)
     if len(raw) < 8 * HEADER:

@@ -405,6 +405,26 @@ The first row is the fast path. On every path:
 
 Without `enable_cache`, nothing is kept: planning builds a `Metadata` every save and the coordinator converts it to a state dict table, the ranks send string tables, and the coordinator writes the table with the fast writer.
 
+## Building the metadata writer
+
+The default Python build tries to compile the C++20 writer with scikit-build-core
+and nanobind. If compilation fails, the Python writer remains available. Set
+`CMAKE_ARGS=-DNVRX_BUILD_METADATA_PICKLER=OFF` to skip compilation or
+`SKBUILD_INSTALL_COMPONENTS=metadata-pickler` to require the native writer.
+
+To build the writer directly, use CMake 3.26 or newer and install nanobind 2.4
+or newer in your Python environment. From the repository root, run
+
+```sh
+cmake -S csrc -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target metadata_pickler
+cmake --install build --component metadata-pickler --prefix "$PWD/build/stage"
+```
+
+This stages the extension under `build/stage/nvidia_resiliency_ext/checkpointing/async_ckpt/_metadata_pickler/`.
+The extension uses the stable ABI on standard CPython 3.12 and newer. Python 3.11
+gets an interpreter-specific extension. Poetry still tags wheels per interpreter.
+
 ## Failure modes and recovery
 
 | Failure                                                     | Detected on | Result                                                                                                                         |
@@ -433,5 +453,5 @@ Without CPU shared memory (`use_cpu_shm_for_gpu_tensors=False`, the `FileSystemW
 | Pickle opcodes of small objects               | `_metadata_pickler/opcodes.py`                                                                                                                          |
 | State dict table and its Python producer      | `_metadata_pickler/state_dict_table.py`                                                                                                                 |
 | Write-result tables                           | `_metadata_pickler/write_result_table.py`                                                                                                               |
-| `.metadata` writers                           | `_metadata_pickler/`: `writer.py` (selection), `native.py` and `native_src/native.cpp` (C++), `pickler.py` (Python)                                     |
+| `.metadata` writers                           | `_metadata_pickler/`: `writer.py` (selection), `native.py` and [native.cpp](../../../csrc/metadata_pickler/native.cpp) (C++), `pickler.py` (Python)     |
 | Async workers, finalize scheduling, SHM drain | `core.py`: `AsyncCallsQueue`, `PersistentAsyncCaller`                                                                                                   |

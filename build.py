@@ -16,8 +16,33 @@
 import os
 import subprocess
 import sys
+from importlib.machinery import EXTENSION_SUFFIXES
+from pathlib import Path
 
-from pybind11.setup_helpers import Pybind11Extension, build_ext
+from scikit_build_core.errors import FailedLiveProcessError, NotFoundError
+from scikit_build_core.setuptools.build_cmake import BuildCMake
+
+
+class BuildMetadataPickler(BuildCMake):
+    """Keep the Python writer available when the optional C++20 build fails."""
+
+    def run(self):
+        # A failed or disabled rebuild must not reuse a previous wheel or editable binary.
+        build_ext = self.get_finalized_command("build_ext")
+        module = "nvidia_resiliency_ext.checkpointing.async_ckpt._metadata_pickler._native"
+        stage = Path(build_ext.get_ext_fullpath(module)).parent
+        for suffix in EXTENSION_SUFFIXES:
+            (stage / f"_native{suffix}").unlink(missing_ok=True)
+
+        components = os.environ.get("SKBUILD_INSTALL_COMPONENTS")
+        try:
+            super().run()
+        except (FailedLiveProcessError, NotFoundError) as error:
+            if components:
+                raise  # An explicitly requested component must build successfully.
+            self.warn(f"Skipping the native metadata writer: {error}")
+        if components and not self.get_outputs():
+            raise RuntimeError(f"CMake installed no files for {components}")
 
 
 def _compile_protos(proto_dir, proto_filenames):
@@ -114,24 +139,4 @@ def build(setup_kwargs):
         print(f"\nERROR: Unexpected error during proto compilation: {e}")
         raise
 
-    # Fast writer for checkpoint .metadata files. Needs only a C++ compiler. If it fails to compile, the
-    # build continues and the checkpointing code falls back to its pure-Python writer.
-    ext_modules = [
-        Pybind11Extension(
-            'nvidia_resiliency_ext.checkpointing.async_ckpt._metadata_pickler._native',
-            [
-                'src/nvidia_resiliency_ext/checkpointing/async_ckpt/_metadata_pickler/native_src/native.cpp'
-            ],
-            extra_compile_args=['-O3'],
-            language='c++',
-            cxx_std=20,
-            optional=True,
-        )
-    ]
-    setup_kwargs.update(
-        {
-            "ext_modules": ext_modules,
-            "cmdclass": {"build_ext": build_ext},
-            "zip_safe": False,
-        }
-    )
+    setup_kwargs.update(cmdclass={"build_cmake": BuildMetadataPickler}, zip_safe=False)

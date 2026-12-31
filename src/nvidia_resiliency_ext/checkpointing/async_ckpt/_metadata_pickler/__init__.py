@@ -16,7 +16,7 @@
 """Internal: fast writer for the ``.metadata`` file of torch distributed checkpoints.
 
 See :mod:`.writer`, which picks the C++ writer (:mod:`.native`, wrapping the optional ``_native``
-extension built from ``native_src/native.cpp``) or the Python writer (:mod:`.pickler`).
+extension built from ``csrc/metadata_pickler/native.cpp``) or the Python writer (:mod:`.pickler`).
 """
 
 from . import write_result_table

@@ -30,10 +30,9 @@ CheckOptions:
   # of pointer to mutable, and its fix then makes the return ill-formed.
   - key: misc-const-correctness.WarnPointersAsPointers
     value: false
-  # pybind11's umbrella header provides both its own API and the CPython API (Python.h); don't ask
-  # for the internal headers that define each name.
+  # Python.h provides the CPython API through internal headers.
   - key: misc-include-cleaner.IgnoreHeaders
-    value: "pybind11/.*;python3\\.[0-9]+/.*"
+    value: 'python3\.[0-9]+/.*'
 
   # readability-identifier-naming
   # Types: PascalCase
