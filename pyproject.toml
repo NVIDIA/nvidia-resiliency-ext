@@ -19,19 +19,29 @@ packages = [
     { include = "nvidia_resiliency_ext", from = "src" },
 ]
 
+include = [
+    { path = "csrc/**/*", format = "sdist" },
+]
+
 exclude = [
     "src/nvidia_resiliency_ext/attribution/legacy_logsage/**",
+    "src/nvidia_resiliency_ext/checkpointing/async_ckpt/_metadata_pickler/_native*.so",
 ]
 
 [tool.poetry.build]
 script = "build.py"
 generate-setup-file = true
 
+[tool.scikit-build]
+cmake.source-dir = "csrc"
+
 [build-system]
 requires = [
     "poetry-core>=1.0.0",
     "poetry-dynamic-versioning[backend]>=1.0.0",
-    "pybind11",
+    "nanobind>=2.4",
+    "scikit-build-core[setuptools]>=1.2",
+    "cmake>=3.26",
     "setuptools",
     "wheel",
     "grpcio-tools>=1.76.0,<1.77.0"

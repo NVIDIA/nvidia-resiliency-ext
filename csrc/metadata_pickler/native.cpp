@@ -21,8 +21,8 @@
 // few small objects (TensorProperties, StorageMeta, ...) are left to the Python `small_pickle`
 // callback.
 
-#include <pybind11/numpy.h>
-#include <pybind11/pybind11.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 
 #include <algorithm>
 #include <array>
@@ -43,7 +43,7 @@
 #include <utility>
 #include <vector>
 
-namespace py = pybind11;
+namespace py = nanobind;
 
 namespace {
 
@@ -77,11 +77,11 @@ enum class Column : uint8_t { Fqn, Index, OffsetNdim, Path, Offset, Length, Flag
 constexpr size_t COLUMNS = 7;
 constexpr int64_t FLAG_INDEX = 0x1, FLAG_OFFSET = 0x2, FLAG_OFFSET_SIZE = 0x4;
 // The gathered tables: one zero-padded table per row.
-using Rows = py::array_t<uint8_t, py::array::c_style | py::array::forcecast>;
+using Rows = py::ndarray<py::numpy, uint8_t const, py::c_contig, py::device::cpu>;
 
 // Reject a malformed table, before anything reads past its row.
 [[noreturn]] void bad_table(std::string_view what) {
-    throw py::value_error("write-result table: " + std::string(what));
+    throw py::value_error(("write-result table: " + std::string(what)).c_str());
 }
 
 // A run of little-endian int64s in a span of bytes, which need not be aligned.
@@ -256,9 +256,9 @@ class WriteResultTable {
 [[nodiscard]] auto getattr(PyObject* obj, PyObject* name) -> py::object {
     PyObject* const r = PyObject_GetAttr(obj, name);
     if (r == nullptr) {
-        throw py::error_already_set();
+        throw py::python_error();
     }
-    return py::reinterpret_steal<py::object>(r);
+    return py::steal<py::object>(r);
 }
 
 // Return a new reference to obj.__dict__, the state pickle writes for the metadata classes. Only
@@ -267,9 +267,9 @@ class WriteResultTable {
 [[nodiscard]] auto instance_dict(PyObject* obj) -> py::object {
     PyObject* const r = PyObject_GenericGetDict(obj, nullptr);
     if (r == nullptr) {
-        throw py::error_already_set();
+        throw py::python_error();
     }
-    auto const d = py::reinterpret_steal<py::object>(r);
+    auto const d = py::steal<py::object>(r);
     if (!PyDict_CheckExact(d.ptr())) {
         throw py::type_error("expected a __dict__");
     }
@@ -280,7 +280,7 @@ class WriteResultTable {
 [[nodiscard]] auto dict_get(PyObject* dict, PyObject* key) -> PyObject* {
     PyObject* const r = PyDict_GetItemWithError(dict, key);
     if ((r == nullptr) && (PyErr_Occurred() != nullptr)) {
-        throw py::error_already_set();
+        throw py::python_error();
     }
     return r;
 }
@@ -296,7 +296,7 @@ class WriteResultTable {
 
 // Return the name of obj's type, for error messages.
 [[nodiscard]] auto type_name(PyObject* obj) -> std::string {
-    return Py_TYPE(obj)->tp_name;
+    return py::str(py::handle(obj).type().attr("__name__")).c_str();
 }
 
 // UTF-8 view of a str's characters, valid while s is alive.
@@ -307,7 +307,7 @@ class WriteResultTable {
     Py_ssize_t n = 0;
     char const* const p = PyUnicode_AsUTF8AndSize(s, &n);
     if (p == nullptr) {
-        throw py::error_already_set();
+        throw py::python_error();
     }
     return {p, static_cast<size_t>(n)};
 }
@@ -321,7 +321,7 @@ class WriteResultTable {
     }
     long long const v = PyLong_AsLongLong(o);
     if (v == -1 && (PyErr_Occurred() != nullptr)) {
-        throw py::error_already_set();
+        throw py::python_error();
     }
     return v;
 }
@@ -333,7 +333,7 @@ constexpr std::string_view STORAGE_DATA = "storage_data";
 
 // Reject a malformed state dict table, before anything reads outside its arrays.
 [[noreturn]] void bad_state_dict_table(std::string_view what) {
-    throw py::value_error("state dict table: " + std::string(what));
+    throw py::value_error(("state dict table: " + std::string(what)).c_str());
 }
 
 // The element types of a state dict table's arrays.
@@ -341,7 +341,7 @@ template <typename T>
 concept TableValue = std::same_as<T, uint8_t> || std::same_as<T, int64_t>;
 
 template <TableValue T>
-using Array = py::array_t<T, py::array::c_style>;
+using Array = py::ndarray<py::numpy, T const, py::ndim<1>, py::c_contig, py::device::cpu>;
 
 // Return the attribute name of table, which must be exactly a tuple, as a StateDictTable's
 // sequences are.
@@ -350,20 +350,23 @@ using Array = py::array_t<T, py::array::c_style>;
     if (!PyTuple_CheckExact(value.ptr())) {
         bad_state_dict_table(std::string(name) + " is not a tuple");
     }
-    return py::reinterpret_steal<py::tuple>(value.release());
+    return py::steal<py::tuple>(value.release());
 }
 
 // Return the attribute name of table, which must be a 1-D, C-contiguous, aligned array of exactly
 // the element type T.
 template <TableValue T>
 [[nodiscard]] auto array_attr(py::handle table, char const* name) -> Array<T> {
-    py::object value = table.attr(name);
-    if (!Array<T>::check_(value) || py::reinterpret_borrow<py::array>(value).ndim() != 1 ||
-        (py::reinterpret_borrow<py::array>(value).flags() &
-         py::detail::npy_api::NPY_ARRAY_ALIGNED_) == 0) {
+    py::object const value = table.attr(name);
+    Array<T> array;
+    // nanobind also accepts other buffer and DLPack providers. A table requires
+    // an actual NumPy array, with no dtype or layout conversion.
+    if (!value.type().is(py::module_::import_("numpy").attr("ndarray")) ||
+        !py::try_cast(value, array, false) ||
+        !py::cast<bool>(value.attr("flags").attr("aligned"))) {
         bad_state_dict_table(std::string(name) + " is not a 1-D array of the expected type");
     }
-    return py::reinterpret_steal<Array<T>>(value.release());
+    return array;
 }
 
 // Return the values of a 1-D array, valid while the array is held.
@@ -374,7 +377,7 @@ template <TableValue T>
 
 // Return the bytes of a bytes object, valid while it is alive.
 [[nodiscard]] auto bytes_view(PyObject* b) -> std::string_view {
-    return {PyBytes_AS_STRING(b), static_cast<size_t>(PyBytes_GET_SIZE(b))};
+    return {PyBytes_AsString(b), static_cast<size_t>(PyBytes_Size(b))};
 }
 
 // A StateDictTable, checked as StateDictTable._check checks it, so that the writer can read its
@@ -389,7 +392,7 @@ class StateDictTableView {
     };
 
     explicit StateDictTableView(py::handle table)
-        : table_(py::reinterpret_borrow<py::object>(table)),
+        : table_(py::borrow(table)),
           fqns_(tuple_attr(table, "fqns")),
           properties_(tuple_attr(table, "properties")),
           others_(tuple_attr(table, "others")),
@@ -407,11 +410,11 @@ class StateDictTableView {
           dims_(values(dims_array_)) {
         py::tuple const fields = tuple_attr(table, "fields");
         for (py::handle const field : fields) {
-            if (!PyTuple_CheckExact(field.ptr()) || PyTuple_GET_SIZE(field.ptr()) != 2) {
+            if (!PyTuple_CheckExact(field.ptr()) || PyTuple_Size(field.ptr()) != 2) {
                 bad_state_dict_table("a field is not a (name, opcodes) tuple");
             }
-            PyObject* const name = PyTuple_GET_ITEM(field.ptr(), 0);
-            PyObject* const opcodes = PyTuple_GET_ITEM(field.ptr(), 1);
+            PyObject* const name = PyTuple_GetItem(field.ptr(), 0);
+            PyObject* const opcodes = PyTuple_GetItem(field.ptr(), 1);
             if (!PyUnicode_CheckExact(name)) {
                 bad_state_dict_table("a field name is a " + type_name(name) + ", not a str");
             }
@@ -421,8 +424,7 @@ class StateDictTableView {
             if (written_here ? opcodes != Py_None : !PyBytes_CheckExact(opcodes)) {
                 bad_state_dict_table("unexpected opcodes of field " + std::string(field_name));
             }
-            fields_.push_back(
-                {std::string(field_name), py::reinterpret_borrow<py::object>(opcodes)});
+            fields_.push_back({std::string(field_name), py::borrow(opcodes)});
         }
         check();
     }
@@ -432,18 +434,20 @@ class StateDictTableView {
     // need it.
     [[nodiscard]] auto fqns_fingerprint() const -> int64_t {
         if (!fqns_fingerprint_) {
-            fqns_fingerprint_ = table_.attr("fqn_list").attr("fingerprint").cast<int64_t>();
+            fqns_fingerprint_ = py::cast<int64_t>(table_.attr("fqn_list").attr("fingerprint"));
         }
         return *fqns_fingerprint_;
     }
     [[nodiscard]] auto fields() const -> std::vector<Field> const& { return fields_; }
-    [[nodiscard]] auto fqn(size_t i) const -> PyObject* { return PyTuple_GET_ITEM(fqns_.ptr(), i); }
+    [[nodiscard]] auto fqn(size_t i) const -> PyObject* {
+        return PyTuple_GetItem(fqns_.ptr(), static_cast<Py_ssize_t>(i));
+    }
     [[nodiscard]] auto kind(size_t i) const -> Kind { return static_cast<Kind>(kind_[i]); }
     [[nodiscard]] auto properties(size_t i) const -> std::string_view {
-        return bytes_view(PyTuple_GET_ITEM(properties_.ptr(), ref_[i]));
+        return bytes_view(PyTuple_GetItem(properties_.ptr(), ref_[i]));
     }
     [[nodiscard]] auto other(size_t i) const -> std::string_view {
-        return bytes_view(PyTuple_GET_ITEM(others_.ptr(), ref_[i]));
+        return bytes_view(PyTuple_GetItem(others_.ptr(), ref_[i]));
     }
     [[nodiscard]] auto ndim(size_t i) const -> size_t { return static_cast<size_t>(ndim_[i]); }
     [[nodiscard]] auto size(size_t i) const -> std::span<int64_t const> {
@@ -463,7 +467,7 @@ class StateDictTableView {
     // Check that the arrays describe entries() entries consistently; see StateDictTable._check.
     void check() const {
         size_t const n = entries();
-        if (std::cmp_not_equal(PyTuple_GET_SIZE(fqns_.ptr()), n) || ref_.size() != n ||
+        if (std::cmp_not_equal(PyTuple_Size(fqns_.ptr()), n) || ref_.size() != n ||
             ndim_.size() != n) {
             bad_state_dict_table("arrays of different lengths");
         }
@@ -531,8 +535,8 @@ class StateDictTableView {
 
     // Return whether ref is the index of a bytes object in pickles.
     [[nodiscard]] static auto holds_pickle(int64_t ref, py::tuple const& pickles) -> bool {
-        return ref >= 0 && ref < PyTuple_GET_SIZE(pickles.ptr()) &&
-               PyBytes_CheckExact(PyTuple_GET_ITEM(pickles.ptr(), ref));
+        return ref >= 0 && ref < PyTuple_Size(pickles.ptr()) &&
+               PyBytes_CheckExact(PyTuple_GetItem(pickles.ptr(), ref));
     }
 
     py::object table_;
@@ -547,13 +551,13 @@ class StateDictTableView {
 
 // Return a numpy array that owns the vector's values, without copying them.
 template <TableValue T>
-[[nodiscard]] auto to_array(std::vector<T>&& vector) -> py::array_t<T> {
+[[nodiscard]] auto to_array(std::vector<T>&& vector) -> py::ndarray<py::numpy, T> {
     auto owned = std::make_unique<std::vector<T>>(std::move(vector));
-    py::capsule const owner(owned.get(), [](void* p) {
+    py::capsule const owner(owned.get(), [](void* p) noexcept {
         std::unique_ptr<std::vector<T>> const reclaimed(static_cast<std::vector<T>*>(p));
     });
-    std::vector<T> const& values = *owned.release();
-    return py::array_t<T>({values.size()}, {sizeof(T)}, values.data(), owner);
+    auto& values = *owned.release();
+    return py::ndarray<py::numpy, T>(values.data(), {values.size()}, owner);
 }
 
 // Transparent hash, so a map keyed by std::string can be looked up by string_view without building
@@ -576,42 +580,42 @@ class StateDictTableBuilder {
     // Look up the metadata classes the conversion checks objects against.
     explicit StateDictTableBuilder(py::object small_pickle)
         : small_pickle_(std::move(small_pickle)) {
-        py::module_ const meta = py::module_::import("torch.distributed.checkpoint.metadata");
+        py::module_ const meta = py::module_::import_("torch.distributed.checkpoint.metadata");
         metadata_cls_ = meta.attr("Metadata");
         tensor_cls_ = meta.attr("TensorStorageMetadata");
         bytes_cls_ = meta.attr("BytesStorageMetadata");
         chunk_cls_ = meta.attr("ChunkStorageMetadata");
-        size_cls_ = py::module_::import("torch").attr("Size");
+        size_cls_ = py::module_::import_("torch").attr("Size");
     }
 
     // Convert metadata, without its storage_data, to an instance of table_cls (a StateDictTable).
     // Use once, on a temporary builder: it moves its arrays and lists into the table.
     [[nodiscard]] auto build(py::handle metadata, py::object const& table_cls) && -> py::object {
         if (!is(metadata.ptr(), metadata_cls_)) {
-            throw py::type_error("expected Metadata, got " + type_name(metadata.ptr()));
+            throw py::type_error(("expected Metadata, got " + type_name(metadata.ptr())).c_str());
         }
         py::object const state = instance_dict(metadata.ptr());
         py::object const entries = getattr(metadata.ptr(), a_state_dict_metadata_.ptr());
         if (!PyDict_CheckExact(entries.ptr())) {
-            throw py::type_error("expected dict for state_dict_metadata, got " +
-                                 type_name(entries.ptr()));
+            throw py::type_error(
+                ("expected dict for state_dict_metadata, got " + type_name(entries.ptr())).c_str());
         }
         // Snapshots, which hold the items while small_pickle runs Python code that could change
         // the dicts.
         py::list fields;
         for (py::handle const item : items(state.ptr())) {
-            PyObject* const name = PyTuple_GET_ITEM(item.ptr(), 0);
+            PyObject* const name = PyTuple_GetItem(item.ptr(), 0);
             std::string_view const field_name = utf8(name);
             bool const written_here =
                 field_name == STATE_DICT_METADATA || field_name == STORAGE_DATA;
             py::object const opcodes = written_here
                                            ? py::object(py::none())
-                                           : py::object(pickled(PyTuple_GET_ITEM(item.ptr(), 1)));
+                                           : py::object(pickled(PyTuple_GetItem(item.ptr(), 1)));
             fields.append(py::make_tuple(py::handle(name), opcodes));
         }
         py::list const entry_items = items(entries.ptr());
         size_t const n = entry_items.size();
-        py::list const fqns(n);
+        py::list fqns;
         kind_.reserve(n);
         ref_.reserve(n);
         ndim_.reserve(n);
@@ -619,13 +623,13 @@ class StateDictTableBuilder {
             starts->reserve(n + 1);
             starts->push_back(0);
         }
-        for (size_t i = 0; i < n; ++i) {
-            PyObject* const fqn = PyTuple_GET_ITEM(entry_items[i].ptr(), 0);
-            PyObject* const entry = PyTuple_GET_ITEM(entry_items[i].ptr(), 1);
+        for (py::handle const item : entry_items) {
+            PyObject* const fqn = PyTuple_GetItem(item.ptr(), 0);
+            PyObject* const entry = PyTuple_GetItem(item.ptr(), 1);
             if (!PyUnicode_CheckExact(fqn)) {
-                throw py::type_error("expected str fqn, got " + type_name(fqn));
+                throw py::type_error(("expected str fqn, got " + type_name(fqn)).c_str());
             }
-            fqns[i] = py::handle(fqn);
+            fqns.append(py::handle(fqn));
             size_t ndim = 0;
             size_t chunks = 0;
             if (std::optional<TensorEntry> const tensor =
@@ -686,8 +690,8 @@ class StateDictTableBuilder {
             !is(size, size_cls_) || (chunks == nullptr) || !PyList_CheckExact(chunks)) {
             return std::nullopt;
         }
-        Py_ssize_t const ndim = PyTuple_GET_SIZE(size);
-        Py_ssize_t const chunk_count = PyList_GET_SIZE(chunks);
+        Py_ssize_t const ndim = PyTuple_Size(size);
+        Py_ssize_t const chunk_count = PyList_Size(chunks);
         if (ndim == 0 && chunk_count > 1) {
             return std::nullopt;  // a scalar saved by several ranks without dedup
         }
@@ -697,7 +701,7 @@ class StateDictTableBuilder {
             return std::nullopt;
         }
         for (Py_ssize_t k = 0; k < chunk_count; ++k) {
-            PyObject* const chunk = PyList_GET_ITEM(chunks, k);
+            PyObject* const chunk = PyList_GetItem(chunks, k);
             py::object const chunk_state =
                 is(chunk, chunk_cls_) ? instance_dict(chunk) : py::object();
             PyObject* const offsets =
@@ -706,13 +710,13 @@ class StateDictTableBuilder {
                 chunk_state ? dict_get(chunk_state.ptr(), a_sizes_.ptr()) : nullptr;
             if (!chunk_state || PyDict_Size(chunk_state.ptr()) != 2 || (offsets == nullptr) ||
                 (sizes == nullptr) || !is(offsets, size_cls_) || !is(sizes, size_cls_) ||
-                PyTuple_GET_SIZE(offsets) != ndim || PyTuple_GET_SIZE(sizes) != ndim ||
+                PyTuple_Size(offsets) != ndim || PyTuple_Size(sizes) != ndim ||
                 !append_dims(offsets, dims_) || !append_dims(sizes, dims_)) {
                 dims_.resize(mark);
                 return std::nullopt;
             }
         }
-        return TensorEntry{.properties = py::reinterpret_borrow<py::object>(properties),
+        return TensorEntry{.properties = py::borrow(properties),
                            .ndim = static_cast<size_t>(ndim),
                            .chunks = static_cast<size_t>(chunk_count)};
     }
@@ -720,9 +724,9 @@ class StateDictTableBuilder {
     // Append a torch.Size's dims; return false unless each is an int within int64 (a torch.Size
     // may also hold numpy ints or larger ints, which only pickle writes exactly).
     [[nodiscard]] static auto append_dims(PyObject* dims, std::vector<int64_t>& out) -> bool {
-        Py_ssize_t const n = PyTuple_GET_SIZE(dims);
+        Py_ssize_t const n = PyTuple_Size(dims);
         for (Py_ssize_t k = 0; k < n; ++k) {
-            PyObject* const dim = PyTuple_GET_ITEM(dims, k);
+            PyObject* const dim = PyTuple_GetItem(dims, k);
             if (!PyLong_CheckExact(dim)) {
                 return false;
             }
@@ -747,20 +751,20 @@ class StateDictTableBuilder {
         if (!PyBytes_CheckExact(b.ptr())) {
             throw py::type_error("small_pickle returned no bytes");
         }
-        return py::reinterpret_steal<py::bytes>(b.release());
+        return py::steal<py::bytes>(b.release());
     }
 
     // Return a snapshot of a dict's items, as a list of (key, value) tuples.
     [[nodiscard]] static auto items(PyObject* dict) -> py::list {
         PyObject* const r = PyDict_Items(dict);
         if (r == nullptr) {
-            throw py::error_already_set();
+            throw py::python_error();
         }
-        return py::reinterpret_steal<py::list>(r);
+        return py::steal<py::list>(r);
     }
 
     [[nodiscard]] static auto is(PyObject* obj, py::object const& cls) -> bool {
-        return static_cast<void const*>(Py_TYPE(obj)) == static_cast<void const*>(cls.ptr());
+        return py::handle(obj).type().is(cls);
     }
 
     py::object small_pickle_;
@@ -778,11 +782,11 @@ class Writer {
    public:
     // Look up the classes the storage_data encoding checks objects against.
     explicit Writer(py::object small_pickle) : small_pickle_(std::move(small_pickle)) {
-        py::module_ const meta = py::module_::import("torch.distributed.checkpoint.metadata");
+        py::module_ const meta = py::module_::import_("torch.distributed.checkpoint.metadata");
         index_cls_ = meta.attr("MetadataIndex");
         info_cls_ =
-            py::module_::import("torch.distributed.checkpoint.filesystem").attr("_StorageInfo");
-        size_cls_ = py::module_::import("torch").attr("Size");
+            py::module_::import_("torch.distributed.checkpoint.filesystem").attr("_StorageInfo");
+        size_cls_ = py::module_::import_("torch").attr("Size");
     }
 
     // Pickle the Metadata that table_view's table was converted from, and return the bytes: a
@@ -792,7 +796,7 @@ class Writer {
                              py::handle storage_data,
                              py::object const& rows) -> py::bytes {
         // Holds the rows the tables point into.
-        Rows const rows_array = rows.is_none() ? Rows() : rows.cast<Rows>();
+        Rows const rows_array = rows.is_none() ? Rows() : py::cast<Rows>(rows);
         std::vector<WriteResultTable> const tables =
             rows.is_none() ? std::vector<WriteResultTable>() : parse_tables(rows_array);
         size_t n_storage = 0;
@@ -825,7 +829,7 @@ class Writer {
             }
         }
         put({SETITEMS, BUILD, STOP});
-        return {out_.data(), out_.size()};
+        return py::bytes(out_.data(), out_.size());
     }
 
    private:
@@ -914,7 +918,7 @@ class Writer {
             // Owns info while small(idx) runs Python code, which could remove it from the dict.
             py::object keep_info;
             if (!is(idx, index_cls_)) {
-                keep_info = py::reinterpret_borrow<py::object>(info);
+                keep_info = py::borrow(info);
                 small(idx);
                 check_size(dict, n);
             } else {
@@ -1132,7 +1136,7 @@ class Writer {
     // Whether obj is exactly of class cls. Objects of exactly the metadata classes are encoded
     // here; others, subclasses included, are left to the stdlib pickler and keep their class.
     [[nodiscard]] static auto is(PyObject* obj, py::object const& cls) -> bool {
-        return static_cast<void const*>(Py_TYPE(obj)) == static_cast<void const*>(cls.ptr());
+        return py::handle(obj).type().is(cls);
     }
 
     // Append raw opcode bytes.
@@ -1232,8 +1236,9 @@ class Writer {
         if (!is(dims, size_cls_)) {
             throw py::type_error("expected torch.Size");
         }
-        put_size(static_cast<size_t>(PyTuple_GET_SIZE(dims)),
-                 [dims](size_t j) { return as_int(PyTuple_GET_ITEM(dims, j)); });
+        put_size(static_cast<size_t>(PyTuple_Size(dims)), [dims](size_t j) {
+            return as_int(PyTuple_GetItem(dims, static_cast<Py_ssize_t>(j)));
+        });
     }
 
     // Write a torch.Size from a state dict table's dims, as size(PyObject*) does.
@@ -1270,7 +1275,7 @@ class Writer {
         char* p = nullptr;
         Py_ssize_t n = 0;
         if (PyBytes_AsStringAndSize(b.ptr(), &p, &n) != 0) {
-            throw py::error_already_set();
+            throw py::python_error();
         }
         append(std::string_view(p, static_cast<size_t>(n)));
     }
@@ -1306,7 +1311,7 @@ class Writer {
 
 }  // namespace
 
-PYBIND11_MODULE(_native, m) {
+NB_MODULE(_native, m) {
     m.doc() = "Fast conversion and pickling of torch.distributed.checkpoint Metadata.";
     m.def(
         "from_metadata",

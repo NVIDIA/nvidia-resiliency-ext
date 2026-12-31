@@ -284,6 +284,8 @@ def _attributes(table: StateDictTable, **changes) -> dict:
 
 # Malformed tables, which a StateDictTable refuses to be and the C++ writer refuses to read.
 MALFORMED = [
+    pytest.param(lambda table: dict(kind=memoryview(table.kind)), id="non-numpy-buffer"),
+    pytest.param(lambda table: dict(kind=table.kind[None, :]), id="wrong-rank"),
     pytest.param(lambda table: dict(kind=table.kind.astype(np.int64)), id="kind-dtype"),
     pytest.param(lambda table: dict(dims=table.dims[::2]), id="not-contiguous"),
     pytest.param(lambda table: dict(dims=_misaligned(table.dims)), id="not-aligned"),

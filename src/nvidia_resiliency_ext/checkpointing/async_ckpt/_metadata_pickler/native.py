@@ -15,7 +15,7 @@
 
 """The C++ writer of the ``.metadata`` pickle, with the same interface as pickler.py.
 
-Importing it raises ImportError if the ``_native`` extension (native_src/native.cpp) isn't built.
+Importing it raises ImportError if the ``_native`` extension is unavailable.
 """
 
 from typing import Optional
