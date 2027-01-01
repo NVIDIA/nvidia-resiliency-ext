@@ -11,6 +11,7 @@ training loop. Fixed CLI timeouts are the recommended configuration.
    integration/megatron
    integration/sections
    integration/segment_health_check
+   integration/kubernetes
 
 .. toctree::
    :maxdepth: 1

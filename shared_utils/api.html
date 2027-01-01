@@ -382,21 +382,13 @@ allowing users to use all standard logging methods:
 <dl class="py method">
 <dt class="sig sig-object py" id="nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_local_rank">
 <span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">get_infra_local_rank</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/nvidia_resiliency_ext/shared_utils/log_manager.html#LogConfig.get_infra_local_rank"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_local_rank" title="Link to this definition"></a></dt>
-<dd></dd></dl>
+<dd><p>Get the launcher index on this node for log prefixes, or None if unknown.</p>
+</dd></dl>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_rank">
 <span class="property"><span class="k"><span class="pre">classmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">get_infra_rank</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/nvidia_resiliency_ext/shared_utils/log_manager.html#LogConfig.get_infra_rank"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_rank" title="Link to this definition"></a></dt>
-<dd><p>Get infrastructure rank with SLURM job array support.</p>
-<dl class="simple">
-<dt>For SLURM job arrays, calculates rank as:</dt><dd><p>array_task_id * nnodes_per_array_task + slurm_procid</p>
-</dd>
-</dl>
-<dl class="field-list simple">
-<dt class="field-odd">Returns<span class="colon">:</span></dt>
-<dd class="field-odd"><p>Infrastructure rank or None if not available</p>
-</dd>
-</dl>
+<dd><p>Get the plain node index for log prefixes from the cluster object, or None if unknown.</p>
 </dd></dl>
 
 <dl class="py method">

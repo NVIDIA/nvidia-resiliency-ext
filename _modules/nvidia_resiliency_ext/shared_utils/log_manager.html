@@ -183,6 +183,7 @@
 <span class="kn">import</span><span class="w"> </span><span class="nn">sys</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Optional</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.shared_utils.cluster</span><span class="w"> </span><span class="kn">import</span> <span class="n">get_cluster</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">nvidia_resiliency_ext.shared_utils.log_node_local_tmp</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">DynamicLogFormatter</span><span class="p">,</span>
     <span class="n">NodeLocalTmpLogHandler</span><span class="p">,</span>
@@ -257,42 +258,16 @@
 <a class="viewcode-back" href="../../../shared_utils/api.html#nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_rank">[docs]</a>
     <span class="nd">@classmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_infra_rank</span><span class="p">(</span><span class="bp">cls</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">"""</span>
-<span class="sd">        Get infrastructure rank with SLURM job array support.</span>
-
-<span class="sd">        For SLURM job arrays, calculates rank as:</span>
-<span class="sd">            array_task_id * nnodes_per_array_task + slurm_procid</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Infrastructure rank or None if not available</span>
-<span class="sd">        """</span>
-        <span class="c1"># Check if we're in a SLURM job array</span>
-        <span class="n">slurm_array_task_id</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_ARRAY_TASK_ID"</span><span class="p">)</span>
-        <span class="n">slurm_procid</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_PROCID"</span><span class="p">)</span>
-
-        <span class="k">if</span> <span class="n">slurm_array_task_id</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">slurm_procid</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="c1"># SLURM job array deployment</span>
-            <span class="n">array_task_id</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">slurm_array_task_id</span><span class="p">)</span>
-            <span class="n">proc_id</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">slurm_procid</span><span class="p">)</span>
-
-            <span class="c1"># Get number of nodes per array task</span>
-            <span class="n">nnodes_per_array</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_NNODES"</span><span class="p">,</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_JOB_NUM_NODES"</span><span class="p">))</span>
-            <span class="k">if</span> <span class="n">nnodes_per_array</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="n">nnodes</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">nnodes_per_array</span><span class="p">)</span>
-                <span class="k">return</span> <span class="n">array_task_id</span> <span class="o">*</span> <span class="n">nnodes</span> <span class="o">+</span> <span class="n">proc_id</span>
-            <span class="c1"># If we can't get nnodes, fall through to regular SLURM_PROCID</span>
-
-        <span class="c1"># Regular SLURM deployment or fallback</span>
-        <span class="k">return</span> <span class="nb">int</span><span class="p">(</span><span class="n">slurm_procid</span><span class="p">)</span> <span class="k">if</span> <span class="n">slurm_procid</span> <span class="k">else</span> <span class="kc">None</span></div>
+<span class="w">        </span><span class="sd">"""Get the plain node index for log prefixes from the cluster object, or None if unknown."""</span>
+        <span class="k">return</span> <span class="n">get_cluster</span><span class="p">()</span><span class="o">.</span><span class="n">log_rank</span><span class="p">()</span></div>
 
 
 <div class="viewcode-block" id="LogConfig.get_infra_local_rank">
 <a class="viewcode-back" href="../../../shared_utils/api.html#nvidia_resiliency_ext.shared_utils.log_manager.LogConfig.get_infra_local_rank">[docs]</a>
     <span class="nd">@classmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_infra_local_rank</span><span class="p">(</span><span class="bp">cls</span><span class="p">):</span>
-        <span class="k">return</span> <span class="p">(</span>
-            <span class="nb">int</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_LOCALID"</span><span class="p">,</span> <span class="s2">"0"</span><span class="p">))</span> <span class="k">if</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"SLURM_LOCALID"</span><span class="p">)</span> <span class="k">else</span> <span class="kc">None</span>
-        <span class="p">)</span></div>
+<span class="w">        </span><span class="sd">"""Get the launcher index on this node for log prefixes, or None if unknown."""</span>
+        <span class="k">return</span> <span class="n">get_cluster</span><span class="p">()</span><span class="o">.</span><span class="n">log_local_rank</span><span class="p">()</span></div>
 
 
 <div class="viewcode-block" id="LogConfig.get_log_level">

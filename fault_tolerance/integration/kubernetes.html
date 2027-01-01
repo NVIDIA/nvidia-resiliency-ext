@@ -1,0 +1,393 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kubernetes &mdash; nvidia-resiliency-ext 0.7.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../_static/css/theme.css?v=9edc463e" />
+      <link rel="stylesheet" type="text/css" href="../../_static/copybutton.css?v=76b2166b" />
+
+  
+      <script src="../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../_static/documentation_options.js?v=5a057da9"></script>
+      <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
+      <script src="../../_static/copybutton.js?v=f281be69"></script>
+    <script src="../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../genindex.html" />
+    <link rel="search" title="Search" href="../../search.html" />
+    <link rel="next" title="Legacy heartbeats API integration" href="heartbeats.html" />
+    <link rel="prev" title="Segment Health Check" href="segment_health_check.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../index.html" class="icon icon-home">
+            nvidia-resiliency-ext
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">Documentation contents:</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../release-notes.html">Release Notes</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="../index.html">InJob restart</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="../usage_guide.html">InJob restart usage guide</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="../integration.html">Integration guides</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="megatron.html">Megatron-LM integration</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sections.html">Sections API integration</a></li>
+<li class="toctree-l3"><a class="reference internal" href="segment_health_check.html">Segment Health Check</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Kubernetes</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#how-it-maps-to-slurm">How it maps to Slurm</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#required-pod-settings">Required pod settings</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#failure-handling">Failure handling</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#node-health-check">Node health check</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#permissions">Permissions</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#topology-aware-ranks">Topology-aware ranks</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#logs-cycle-info-and-progress">Logs, cycle info and progress</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#multi-node-nvlink-imex-not-yet-tested">Multi-node NVLink (IMEX), not yet tested</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="heartbeats.html">Legacy heartbeats API integration</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="../examples.html">Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../configuration.html">Configuration and timeouts</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../deployment.html">Multinode deployment</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../operations.html">Operations and troubleshooting</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../services.html">Optional health checks and attribution</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../timeout_dump.html">Timeout dumps</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../api.html">API documentation</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../../checkpointing/async/index.html">Async Checkpointing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../checkpointing/local/index.html">Local Checkpointing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../straggler_det/index.html">Straggler Detection</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../attribution/index.html">Failure Attribution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../shared_utils/index.html">Shared Utilities</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../index.html">nvidia-resiliency-ext</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../index.html">InJob restart</a></li>
+          <li class="breadcrumb-item"><a href="../integration.html">Integration guides</a></li>
+      <li class="breadcrumb-item active">Kubernetes</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../_sources/fault_tolerance/integration/kubernetes.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="kubernetes">
+<h1>Kubernetes<a class="headerlink" href="#kubernetes" title="Link to this heading"></a></h1>
+<p>NVRx InJob restart runs on Kubernetes with the same launcher as on Slurm. Use
+<code class="docutils literal notranslate"><span class="pre">--ft-cluster</span> <span class="pre">k8s</span></code> and deploy the workload as a
+<a class="reference external" href="https://jobset.sigs.k8s.io/">JobSet</a>. The tested example is in
+<code class="docutils literal notranslate"><span class="pre">examples/fault_tolerance/deployment/k8s</span></code>. It runs on a local
+<a class="reference external" href="https://kind.sigs.k8s.io/">kind</a> cluster with fake GPUs.</p>
+<section id="how-it-maps-to-slurm">
+<h2>How it maps to Slurm<a class="headerlink" href="#how-it-maps-to-slurm" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Slurm</p></th>
+<th class="head"><p>Kubernetes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Job array task (one segment)</p></td>
+<td><p>Child Job of a JobSet (one segment)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Hot spare task</p></td>
+<td><p>Extra child Job. Its pods join the rendezvous and wait as standby.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--kill-on-bad-exit</span></code></p></td>
+<td><p>The Job controller ends the other pods of a child Job when one pod fails.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Scheduler requeues or chains the next job</p></td>
+<td><p>JobSet recreates only the failed child Job.</p></td>
+</tr>
+<tr class="row-even"><td><p>Segment health file</p></td>
+<td><p>Node check: the node is cordoned or has a new taint.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Shared Lustre path</p></td>
+<td><p>A <code class="docutils literal notranslate"><span class="pre">ReadWriteMany</span></code> volume that every pod mounts.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Run the rendezvous host on the first pod of a child Job named <code class="docutils literal notranslate"><span class="pre">control</span></code>. Make
+<code class="docutils literal notranslate"><span class="pre">control</span></code> its own replicated job, listed first in the JobSet, with the same pod
+template as the other segments (use a YAML anchor to avoid copying it). It is a
+segment like the others. It has its own name only so that a failure policy rule can
+match it, because a rule cannot pick one child Job inside a replicated job. Point
+<code class="docutils literal notranslate"><span class="pre">--rdzv-endpoint</span></code> at it through the JobSet headless Service, for example
+<code class="docutils literal notranslate"><span class="pre">&lt;jobset&gt;-control-0-0.&lt;jobset&gt;:29400</span></code>. Set <code class="docutils literal notranslate"><span class="pre">--ft-segment</span></code> to the number of pods
+in one child Job, and <code class="docutils literal notranslate"><span class="pre">--nnodes</span></code> to <code class="docutils literal notranslate"><span class="pre">&lt;active</span> <span class="pre">pods&gt;:&lt;all</span> <span class="pre">pods&gt;</span></code>.</p>
+</section>
+<section id="required-pod-settings">
+<h2>Required pod settings<a class="headerlink" href="#required-pod-settings" title="Link to this heading"></a></h2>
+<p>The launcher reads these environment variables.</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Variable</p></th>
+<th class="head"><p>Source</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">JOB_COMPLETION_INDEX</span></code></p></td>
+<td><p>Set by Kubernetes for Indexed Jobs.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">NVRX_JOB_INDEX</span></code></p></td>
+<td><p>Downward API: label <code class="docutils literal notranslate"><span class="pre">jobset.sigs.k8s.io/job-global-index</span></code>. This index counts
+child Jobs across all replicated jobs. The label <code class="docutils literal notranslate"><span class="pre">job-index</span></code> restarts at 0
+in each replicated job, so it would repeat.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">NVRX_JOB_RESTART_ATTEMPT</span></code></p></td>
+<td><p>Downward API: label <code class="docutils literal notranslate"><span class="pre">jobset.sigs.k8s.io/job-restart-attempt</span></code>. It counts how
+often this child Job was recreated. NVRx joins it to the job index to form the
+replacement group id, so the pods that replace a failed child Job are not
+dropped with the group that failed a health check.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">NVRX_NODE_NAME</span></code></p></td>
+<td><p>Downward API: <code class="docutils literal notranslate"><span class="pre">spec.nodeName</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">NVRX_JOBSET_UID</span></code></p></td>
+<td><p>Downward API: label <code class="docutils literal notranslate"><span class="pre">jobset.sigs.k8s.io/jobset-uid</span></code>. NVRx uses it as the
+job id. It differs between runs, even when the JobSet name is reused.</p></td>
+</tr>
+</tbody>
+</table>
+<p>The node index is <code class="docutils literal notranslate"><span class="pre">NVRX_JOB_INDEX</span> <span class="pre">*</span> <span class="pre">&lt;pods</span> <span class="pre">per</span> <span class="pre">child</span> <span class="pre">Job&gt;</span> <span class="pre">+</span> <span class="pre">JOB_COMPLETION_INDEX</span></code>.</p>
+</section>
+<section id="failure-handling">
+<h2>Failure handling<a class="headerlink" href="#failure-handling" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Event</p></th>
+<th class="head"><p>What happens</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>A worker process fails</p></td>
+<td><p>The launcher restarts the worker group in place. No pod changes.</p></td>
+</tr>
+<tr class="row-odd"><td><p>A pod of a segment exits with a non-zero code, or its node is lost</p></td>
+<td><p>The child Job fails. JobSet recreates that child Job only, and the scheduler
+places it on a healthy segment. A standby segment replaces it in the
+meantime. The other segments keep running.</p></td>
+</tr>
+<tr class="row-even"><td><p>A pod of the <code class="docutils literal notranslate"><span class="pre">control</span></code> job exits with a non-zero code, or its node is lost</p></td>
+<td><p>The rendezvous host is gone, so every launcher exits. JobSet recreates all
+child Jobs together and increments the JobSet counter
+<code class="docutils literal notranslate"><span class="pre">jobset.sigs.k8s.io/restart-attempt</span></code>. This is a new generation. On Slurm
+the same event ends the job array and the next job in the chain starts.</p></td>
+</tr>
+<tr class="row-odd"><td><p>A launcher receives SIGTERM (eviction or delete)</p></td>
+<td><p>It exits with code <code class="docutils literal notranslate"><span class="pre">128</span> <span class="pre">+</span> <span class="pre">15</span></code>, so the pod counts as failed. On Slurm a
+signal after a clean stop exits 0; on Kubernetes that would hide the lost
+node.</p></td>
+</tr>
+<tr class="row-even"><td><p>NVRx decides not to restart (exit code 93)</p></td>
+<td><p>The pod failure policy fails the child Job, and the JobSet failure policy
+fails the whole JobSet.</p></td>
+</tr>
+</tbody>
+</table>
+<p>Set these on the JobSet:</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">failurePolicy</span></code> with three rules, in this order. The first match wins.</p>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">FailJobSet</span></code> for the pod failure policy reason (exit code 93).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">RestartJobSet</span></code> with <code class="docutils literal notranslate"><span class="pre">targetReplicatedJobs:</span> <span class="pre">[control]</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">RestartJobAndIgnoreMaxRestarts</span></code> for everything else.</p></li>
+</ol>
+<p>Rule 3 matches every failure, so JobSet never falls back to its default action,
+which restarts the whole JobSet. The <code class="docutils literal notranslate"><span class="pre">RestartJob</span></code> action in rule 3 needs the
+JobSet <code class="docutils literal notranslate"><span class="pre">RestartJob</span></code> feature gate (alpha).</p>
+</li>
+<li><p>Set <code class="docutils literal notranslate"><span class="pre">maxRestarts</span></code> to the number of generations you allow. Two limits apply, like
+a Slurm job plus the length of its chain:</p>
+<ul class="simple">
+<li><p>The NVRx <code class="docutils literal notranslate"><span class="pre">--max-restarts</span></code> option limits restarts inside one generation. A new
+generation has a new rendezvous store and starts with a fresh budget. When the
+budget runs out, every launcher exits with code 1. This is not exit code 93,
+because NVRx leaves the retry policy to the scheduler.</p></li>
+<li><p>The JobSet <code class="docutils literal notranslate"><span class="pre">maxRestarts</span></code> limits the generations. Rule 2 counts toward it. Without
+it, a job that keeps failing would restart forever. When it is reached, JobSet fails
+the whole JobSet. Replacing one segment (rule 3) does not count toward it.</p></li>
+</ul>
+</li>
+<li><p>On the child Job, <code class="docutils literal notranslate"><span class="pre">backoffLimit:</span> <span class="pre">0</span></code> and a <code class="docutils literal notranslate"><span class="pre">podFailurePolicy</span></code> that fails the
+Job on exit code 93.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">restartPolicy:</span> <span class="pre">Never</span></code> and a short <code class="docutils literal notranslate"><span class="pre">terminationGracePeriodSeconds</span></code>.</p></li>
+</ul>
+<p>KAI Scheduler needs the JobSet annotation
+<code class="docutils literal notranslate"><span class="pre">kai.scheduler/staleness-grace-period:</span> <span class="pre">&quot;-1s&quot;</span></code>. Without it, KAI evicts every pod of
+the JobSet when one child Job stays pending for more than 60 seconds.</p>
+</section>
+<section id="node-health-check">
+<h2>Node health check<a class="headerlink" href="#node-health-check" title="Link to this heading"></a></h2>
+<p>Before each rendezvous join, the launcher checks its node. The node is bad if it is
+cordoned, or if it has a <code class="docutils literal notranslate"><span class="pre">NoSchedule</span></code> or <code class="docutils literal notranslate"><span class="pre">NoExecute</span></code> taint that it did not have
+when the launcher started. Permanent taints that the pod tolerates, such as a GPU
+taint, are ignored. If the Kubernetes API is not reachable, the node counts as
+healthy.</p>
+<p>The check always runs on Kubernetes. The option <code class="docutils literal notranslate"><span class="pre">--ft-segment-health-check-dir</span></code>
+applies to Slurm only and has no effect here.</p>
+<p>An operator or health-check tool marks a node bad by cordoning it or adding a taint.
+Workload pods need no permission to do this.</p>
+</section>
+<section id="permissions">
+<h2>Permissions<a class="headerlink" href="#permissions" title="Link to this heading"></a></h2>
+<p>The launcher reads its own node through the pod’s service account. It needs one
+read-only permission, <code class="docutils literal notranslate"><span class="pre">get</span></code> on <code class="docutils literal notranslate"><span class="pre">nodes</span></code>. Nodes are cluster-scoped, so this is a
+<code class="docutils literal notranslate"><span class="pre">ClusterRole</span></code>. See <code class="docutils literal notranslate"><span class="pre">rbac.yaml</span></code> in the example. The pods need no other rights: no
+<code class="docutils literal notranslate"><span class="pre">delete</span> <span class="pre">pods</span></code>, no taint rights, no write access.</p>
+<p>The call uses the standard in-cluster settings: the service account token and CA file
+under <code class="docutils literal notranslate"><span class="pre">/var/run/secrets/kubernetes.io/serviceaccount/</span></code> and the
+<code class="docutils literal notranslate"><span class="pre">KUBERNETES_SERVICE_HOST</span></code> and <code class="docutils literal notranslate"><span class="pre">KUBERNETES_SERVICE_PORT</span></code> variables. Do not set
+<code class="docutils literal notranslate"><span class="pre">automountServiceAccountToken:</span> <span class="pre">false</span></code>.</p>
+</section>
+<section id="topology-aware-ranks">
+<h2>Topology-aware ranks<a class="headerlink" href="#topology-aware-ranks" title="Link to this heading"></a></h2>
+<p>Pass <code class="docutils literal notranslate"><span class="pre">--ft-topology-levels</span> <span class="pre">N</span></code> to group neighbouring nodes under the same switches.
+The launcher reads the labels <code class="docutils literal notranslate"><span class="pre">fabric.topograph.run/tier-&lt;N-1&gt;</span></code> to
+<code class="docutils literal notranslate"><span class="pre">fabric.topograph.run/tier-0</span></code> from its node (<code class="docutils literal notranslate"><span class="pre">tier-0</span></code> is the level nearest the
+node) and puts a hash of each value in the high bits of the node rank. Use
+<code class="docutils literal notranslate"><span class="pre">--ft-topology-labels</span></code> to name other labels. If you pass labels, every node must
+have all of them. The NVLink domain id comes from the label
+<code class="docutils literal notranslate"><span class="pre">nvidia.com/gpu.clique</span></code> (change it with <code class="docutils literal notranslate"><span class="pre">--ft-domain-label</span></code>).</p>
+</section>
+<section id="logs-cycle-info-and-progress">
+<h2>Logs, cycle info and progress<a class="headerlink" href="#logs-cycle-info-and-progress" title="Link to this heading"></a></h2>
+<p>Use the same logging options as on Slurm, with paths on the shared volume:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>--ft-per-cycle-applog-prefix=/shared/nvrx/&lt;run&gt;/gen-&lt;n&gt;/logs/&lt;name&gt;.log
+--ft-nvrx-logfile=/shared/nvrx/&lt;run&gt;/gen-&lt;n&gt;/logs/nvrx.log
+--ft-cycle-info-dir=/shared/nvrx/&lt;run&gt;/gen-&lt;n&gt;/cycle_infos
+--ft-checkpoint-iteration-file=/shared/nvrx/&lt;run&gt;/checkpoints/latest_checkpointed_iteration.txt
+</pre></div>
+</div>
+<p><code class="docutils literal notranslate"><span class="pre">--ft-nvrx-logfile</span></code> turns on the gRPC log server. Every pod streams its logs to the
+rendezvous host, which is the only writer of these files.</p>
+<p>Build the paths from two values that JobSet puts on every pod as labels. Pass them to
+the container with the downward API (no extra permissions needed). Both are the same
+in every pod:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">&lt;run&gt;</span></code> is the JobSet name plus the JobSet UID. The UID keeps a new run, even with
+the same JobSet name, out of an old directory.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">&lt;n&gt;</span></code> is the label <code class="docutils literal notranslate"><span class="pre">jobset.sigs.k8s.io/restart-attempt</span></code>, the JobSet restart
+counter. It grows only when the <code class="docutils literal notranslate"><span class="pre">control</span></code> job fails and JobSet recreates every
+child Job inside the same JobSet. The UID does not change, so <code class="docutils literal notranslate"><span class="pre">&lt;n&gt;</span></code> separates the
+generations. This plays the role of the next job array in a Slurm chain. Do not use
+the label <code class="docutils literal notranslate"><span class="pre">job-restart-attempt</span></code>: it counts restarts of one child Job, so it differs
+between pods.</p></li>
+</ul>
+<p>Logs and cycle info go in <code class="docutils literal notranslate"><span class="pre">gen-&lt;n&gt;</span></code>. The checkpoint files stay in <code class="docutils literal notranslate"><span class="pre">&lt;run&gt;</span></code>, so a new
+generation resumes from them. The checkpoint iteration file feeds the progress tracker, which stops the job with exit code 93 when restarts
+make no progress.</p>
+</section>
+<section id="multi-node-nvlink-imex-not-yet-tested">
+<h2>Multi-node NVLink (IMEX), not yet tested<a class="headerlink" href="#multi-node-nvlink-imex-not-yet-tested" title="Link to this heading"></a></h2>
+<div class="admonition warning">
+<p class="admonition-title">Warning</p>
+<p>This section comes from reading the NVIDIA DRA driver and KAI Scheduler sources
+and documentation. Nobody has run it on a GB200 cluster with NVRx. The kind example
+does not cover it, because fake GPUs have no IMEX.</p>
+</div>
+<p>On GB200 NVL72 systems, pods that talk over NVLink need an IMEX domain. On Kubernetes
+the NVIDIA DRA driver for GPUs provides it through the <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code> resource
+(<code class="docutils literal notranslate"><span class="pre">resource.nvidia.com/v1beta1</span></code>). DRA is Dynamic Resource Allocation, the Kubernetes
+API for requesting devices through resource claims.</p>
+<p>What the driver documents:</p>
+<ul class="simple">
+<li><p>A <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code> makes the controller start IMEX daemons on the nodes that run
+the claiming pods, and create a <code class="docutils literal notranslate"><span class="pre">ResourceClaimTemplate</span></code>. With <code class="docutils literal notranslate"><span class="pre">spec.numNodes:</span> <span class="pre">0</span></code>
+(the recommended value), each pod starts as soon as its own node’s daemon is up.</p></li>
+<li><p>A pod claims the IMEX channel with <code class="docutils literal notranslate"><span class="pre">resourceClaims</span></code> (<code class="docutils literal notranslate"><span class="pre">resourceClaimTemplateName</span></code>)
+and <code class="docutils literal notranslate"><span class="pre">resources.claims</span></code> on the container.</p></li>
+<li><p>The driver does not pin pods to one NVLink clique. Pods of one <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code>
+that land in different cliques get separate IMEX domains. Constrain the placement
+yourself, for example with a KAI topology level on <code class="docutils literal notranslate"><span class="pre">nvidia.com/gpu.clique</span></code>.</p></li>
+<li><p>KAI needs its <code class="docutils literal notranslate"><span class="pre">DynamicResourceAllocation</span></code> feature gate on, for the scheduler and
+the binder.</p></li>
+<li><p>A <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code> outlives its pods. The daemon stays on a node until the last
+claim is released.</p></li>
+</ul>
+<p>Open questions for NVRx. Test each one before relying on it:</p>
+<ul class="simple">
+<li><p>Whether to create one <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code> per child Job, so that each segment has its
+own IMEX domain. JobSet does not create <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code> objects, so a Helm chart or
+an operator would have to.</p></li>
+<li><p>Whether a replaced child Job can reuse the previous <code class="docutils literal notranslate"><span class="pre">ComputeDomain</span></code>, or needs a
+new one.</p></li>
+<li><p>Whether KAI topology constraints work together with DRA resource claims.</p></li>
+<li><p>What the default elastic mode does when a node of the domain fails.</p></li>
+<li><p>The daemon start-up time. The driver allows up to 20 minutes, so size
+<code class="docutils literal notranslate"><span class="pre">--rdzv-conf</span> <span class="pre">join_timeout</span></code> and <code class="docutils literal notranslate"><span class="pre">store_connect_wait_seconds</span></code> to fit.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="segment_health_check.html" class="btn btn-neutral float-left" title="Segment Health Check" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="heartbeats.html" class="btn btn-neutral float-right" title="Legacy heartbeats API integration" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024, NVIDIA Corporation.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
