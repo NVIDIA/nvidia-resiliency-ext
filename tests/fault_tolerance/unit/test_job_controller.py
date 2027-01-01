@@ -470,6 +470,22 @@ def test_controller_main_preserves_its_exit_status(exit_code):
     assert exited.value.code == exit_code
 
 
+def test_controller_main_sets_the_cluster_before_running():
+    """The job-controller is its own process, so it must set the cluster itself."""
+    order = []
+    args = _args()
+    with (
+        patch.object(job_controller, "read_child_args", return_value=args),
+        patch.object(
+            job_controller, "configure_cluster", side_effect=lambda a: order.append(("cluster", a))
+        ),
+        patch.object(job_controller, "run", side_effect=lambda a: order.append(("run", a)) or 0),
+        pytest.raises(SystemExit),
+    ):
+        job_controller.main()
+    assert order == [("cluster", args), ("run", args)]
+
+
 def test_controller_rejects_independent_module_invocation():
     result = subprocess.run(
         [sys.executable, "-m", job_controller.__name__, "--help"],

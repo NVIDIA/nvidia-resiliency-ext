@@ -2366,6 +2366,46 @@ class TestCycleTelemetry:
         assert agent._workers_cycle == 4
 
 
+def test_launch_agent_signal_exception_on_k8s_re_raises():
+    """On k8s a SIGTERM means the pod is lost: exit non-zero even if no rank failed."""
+    from types import SimpleNamespace
+
+    from torch.distributed.elastic.multiprocessing import SignalException
+
+    from nvidia_resiliency_ext.fault_tolerance import launcher
+    from nvidia_resiliency_ext.shared_utils.cluster import K8sCluster
+
+    rdzv_handler = MagicMock()
+    rdzv_handler._attribution_service = None
+    spec = SimpleNamespace(rdzv_handler=rdzv_handler)
+    agent = MagicMock()
+    agent.run.side_effect = SignalException(
+        "simulated signal",
+        sigval=signal.Signals(signal.SIGTERM),
+    )
+    agent._rdzv_handler = rdzv_handler
+    agent.any_rank_failed.return_value = False
+
+    config = _make_launch_agent_config(fault_tol_cfg=FaultToleranceConfig())
+
+    with (
+        patch.object(launcher, "_get_addr_and_port", return_value=("host", 29500)),
+        patch.object(launcher, "_is_store_host", return_value=False),
+        patch.object(launcher, "WorkerSpec", return_value=spec),
+        patch.object(launcher.rdzv_registry, "get_rendezvous_handler", return_value=rdzv_handler),
+        patch.object(launcher, "LocalElasticAgent", return_value=agent),
+        patch.object(launcher.metrics, "initialize_metrics"),
+        patch.object(launcher.events, "record") as record_event,
+    ):
+        with patch.object(launcher, "get_cluster", return_value=K8sCluster()):
+            with pytest.raises(SignalException):
+                launcher.launch_agent(config, "train.py", [])
+
+    record_event.assert_called_once_with(agent.get_event_failed.return_value)
+    rdzv_handler.shutdown.assert_not_called()
+    rdzv_handler.shutdown_due_to_failure.assert_not_called()
+
+
 def _end_report_agent(cycle_info_dir="/cycle_infos"):
     """Agent with just the state _record_cycle_end_report reads; two workers, global ranks 4
     and 5."""

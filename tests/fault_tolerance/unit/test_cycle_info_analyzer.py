@@ -180,6 +180,8 @@ class TestCycleAnalyzerProcess:
             cycle_info_job_id="job-a",
             cycle_log_prefix="/logs/train.log",
             address="unix:/tmp/a.sock",
+            cluster="slurm",
+            cluster_options={},
         )
         assert kwargs == dict(stdout=subprocess.PIPE)
         assert process.process is spawn.return_value
@@ -772,3 +774,25 @@ class TestWhenCyclesAreWritten:
 
         assert self._written(analyzer) == [3]
         logger.warning.assert_called_once()
+
+
+def test_analyzer_main_sets_the_cluster_from_its_arguments(monkeypatch):
+    """The child process reads job id and attempt index for the cluster it was started with."""
+    import argparse
+
+    seen = []
+    args = argparse.Namespace(
+        cycle_info_dir="/nvrx",
+        cycle_info_job_id=None,
+        cycle_log_prefix=None,
+        address="unix:/tmp/a.sock",
+        cluster="k8s",
+        cluster_options={"pods_per_job": 2},
+    )
+    monkeypatch.setattr(analyzer_module, "read_child_args", lambda: args)
+    monkeypatch.setattr(
+        analyzer_module, "set_cluster", lambda name, **options: seen.append((name, options))
+    )
+    monkeypatch.setattr(analyzer_module, "_run_cycle_analyzer", lambda *a: None)
+    analyzer_module.main()
+    assert seen == [("k8s", {"pods_per_job": 2})]

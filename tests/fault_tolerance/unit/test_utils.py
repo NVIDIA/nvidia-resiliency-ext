@@ -323,7 +323,7 @@ class TestGetInfrastructureRank:
         rank = get_infrastructure_rank()
         assert rank == 421  # Digits: 4, 2, 1 -> 421
 
-    @patch('nvidia_resiliency_ext.fault_tolerance.utils.logger')
+    @patch('nvidia_resiliency_ext.shared_utils.cluster.slurm.logger')
     def test_logging_for_topology_addr(self, mock_logger):
         """Test that appropriate debug logs are generated for SLURM_TOPOLOGY_ADDR."""
         os.environ['SLURM_TOPOLOGY_ADDR'] = 'block1.node0'
@@ -336,7 +336,7 @@ class TestGetInfrastructureRank:
         mock_logger.debug.assert_called_once()
         assert "SLURM_TOPOLOGY_ADDR" in mock_logger.debug.call_args[0][0]
 
-    @patch('nvidia_resiliency_ext.fault_tolerance.utils.logger')
+    @patch('nvidia_resiliency_ext.shared_utils.cluster.slurm.logger')
     def test_logging_for_nodename(self, mock_logger):
         """Test that appropriate debug logs are generated for NVRX_INFRA_RANK_FROM_NODENAME."""
         os.environ['NVRX_INFRA_RANK_FROM_NODENAME'] = '1'
@@ -348,7 +348,7 @@ class TestGetInfrastructureRank:
         mock_logger.debug.assert_called_once()
         assert "SLURMD_NODENAME" in mock_logger.debug.call_args[0][0]
 
-    @patch('nvidia_resiliency_ext.fault_tolerance.utils.logger')
+    @patch('nvidia_resiliency_ext.shared_utils.cluster.slurm.logger')
     def test_logging_for_no_env_vars(self, mock_logger):
         """Test that appropriate debug logs are generated when no env vars are set."""
         rank = get_infrastructure_rank()

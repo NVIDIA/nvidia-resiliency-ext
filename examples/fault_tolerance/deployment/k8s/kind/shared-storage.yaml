@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Shared storage for the example, as a ReadWriteMany claim. On kind it is backed by
+# the host directory that every worker mounts at /shared (see kind-config.yaml).
+# On a real cluster, create a claim named nvrx-shared on your shared filesystem
+# (Lustre, NFS, WekaFS) and skip this file.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: nvrx-shared
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath:
+    path: /shared
+    type: Directory
+  claimRef:
+    namespace: default
+    name: nvrx-shared
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nvrx-shared
+  namespace: default
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: nvrx-shared
+  resources:
+    requests:
+      storage: 10Gi

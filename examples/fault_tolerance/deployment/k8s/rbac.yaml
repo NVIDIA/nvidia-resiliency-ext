@@ -1,0 +1,34 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Lets NVRx launchers read their own node (labels and taints). Read-only.
+# Development setting: the grant is cluster-wide, so any pod using this service
+# account can read every node. In shared clusters, ask the platform team for a
+# narrower arrangement.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nvrx
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nvrx-read-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nvrx-read-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: nvrx-read-nodes
+subjects:
+  - kind: ServiceAccount
+    name: nvrx
+    namespace: default

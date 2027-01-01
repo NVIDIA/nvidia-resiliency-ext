@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NVRx InJob restart on Kubernetes, with the rendezvous host on the first pod
+# of the "control" child Job (colocated control). One child Job is one segment
+# (an NVLink domain). The "control" job is a segment like the others. It has
+# its own name only so that a failure rule can match it.
+#
+# Shape: 3 child Jobs of 2 pods (control, seg-0, seg-1). Two are active; the
+# third is a spare that waits until a segment is replaced. --nnodes is
+# MIN:MAX = active:all.
+#
+# How a failure is handled (rules are checked in order):
+#   1. Exit code 93 means "do not restart": it fails the whole JobSet.
+#   2. The "control" child Job fails: the rendezvous host is gone, so every
+#      child Job is recreated together (RestartJobSet). The JobSet-level counter
+#      restart-attempt grows by one. It is the same in every pod and names the
+#      new generation of logs and cycle info. This counts toward maxRestarts.
+#   3. Any other child Job fails: JobSet recreates that child Job only
+#      (RestartJobAndIgnoreMaxRestarts). The healthy segments keep running.
+# Rule 3 matches everything, so JobSet never falls back to its default action.
+# Two limits, like a Slurm job plus the length of its chain:
+#   - NVRx --max-restarts: restarts inside one generation. A new generation has a
+#     new rendezvous store, so it starts with a fresh budget.
+#   - JobSet maxRestarts: how many generations. When the NVRx budget runs out, every
+#     launcher exits with code 1, the control rule fires, and after maxRestarts
+#     generations JobSet fails the whole JobSet.
+# Replacing a segment is not limited by JobSet; NVRx --max-restarts limits it.
+#
+# Needs the JobSet RestartJob feature gate (on in kind/) and rbac.yaml.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: nvrx-demo
+  namespace: default
+  labels:
+    kai.scheduler/queue: nvrx-queue
+  annotations:
+    # Required. Without it, KAI evicts every pod of the JobSet when one child Job
+    # is pending longer than 60 s. A negative value turns that eviction off.
+    kai.scheduler/staleness-grace-period: "-1s"
+spec:
+  failurePolicy:
+    maxRestarts: 3
+    rules:
+      # Exit code 93 fails the child Job with the reason PodFailurePolicy: stop everything.
+      - name: noRestart
+        action: FailJobSet
+        onJobFailureReasons: ["PodFailurePolicy"]
+      # The rendezvous host is gone: recreate every child Job as a new generation.
+      - name: newGeneration
+        action: RestartJobSet
+        targetReplicatedJobs: ["control"]
+      # Anything else: recreate just the failed child Job.
+      - name: replaceSegment
+        action: RestartJobAndIgnoreMaxRestarts
+  replicatedJobs:
+    # Listed first, so its job-global-index is 0 and its first pod is the rendezvous host.
+    - name: control
+      replicas: 1
+      template: &segment
+        metadata:
+          annotations:
+            kai.scheduler/topology: nvrx-topology
+            kai.scheduler/topology-required-placement: nvidia.com/gpu.clique
+        spec:
+          parallelism: 2
+          completions: 2
+          completionMode: Indexed
+          backoffLimit: 0
+          podFailurePolicy:
+            rules:
+              - action: FailJob
+                onExitCodes:
+                  containerName: main
+                  operator: In
+                  values: [93]
+          template:
+            metadata:
+              labels:
+                kai.scheduler/queue: nvrx-queue
+            spec:
+              schedulerName: kai-scheduler
+              serviceAccountName: nvrx
+              restartPolicy: Never
+              terminationGracePeriodSeconds: 10
+              containers:
+                - name: main
+                  image: nvrx-k8s-test:dev
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: NVRX_JOBSET_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: "metadata.labels['jobset.sigs.k8s.io/jobset-name']"
+                    # Unique per run, even when the JobSet name is reused. NVRx uses it as the job id.
+                    - name: NVRX_JOBSET_UID
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: "metadata.labels['jobset.sigs.k8s.io/jobset-uid']"
+                    # Index of this child Job across the whole JobSet (control is 0, then seg-0, ...).
+                    # The per-entry label job-index would repeat 0 in "control" and "seg".
+                    - name: NVRX_JOB_INDEX
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: "metadata.labels['jobset.sigs.k8s.io/job-global-index']"
+                    # Counts how often this child Job was recreated. It is the same for the pods of
+                    # one child Job. NVRx adds it to the replacement group id, so the pods that
+                    # replace a failed child Job are not treated as the group that failed.
+                    - name: NVRX_JOB_RESTART_ATTEMPT
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: "metadata.labels['jobset.sigs.k8s.io/job-restart-attempt']"
+                    # Counts whole-JobSet restarts. It is the same in every pod, and it grows
+                    # each time the control child Job fails. It names the generation.
+                    - name: NVRX_GENERATION
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: "metadata.labels['jobset.sigs.k8s.io/restart-attempt']"
+                    - name: NVRX_NODE_NAME
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: spec.nodeName
+                    # Everything NVRx writes for this run goes under one shared directory.
+                    # The JobSet UID is in the name, so a new run never reuses an old directory.
+                    - name: NVRX_RUN_DIR
+                      value: /shared/nvrx/$(NVRX_JOBSET_NAME)-$(NVRX_JOBSET_UID)
+                    # Logs and cycle info go in one subdirectory per generation, like one Slurm job id.
+                    # Checkpoints stay in NVRX_RUN_DIR so a new generation resumes from them.
+                    - name: NVRX_LOG_DIR
+                      value: $(NVRX_RUN_DIR)/gen-$(NVRX_GENERATION)
+                    # "stuck" makes every restart look like no progress, so NVRx exits 93.
+                    - name: NVRX_STUB_PROGRESS
+                      value: advance
+                  command:
+                    - python
+                    - -m
+                    - nvidia_resiliency_ext.fault_tolerance.launcher
+                    - --ft-cluster=k8s
+                    - --ft-segment=2
+                    - --ft-topology-levels=3
+                    - --nnodes=4:6
+                    - --nproc-per-node=1
+                    - --max-restarts=100
+                    - --rdzv-id=$(NVRX_JOBSET_NAME)
+                    # The first pod of the control child Job; the JobSet headless Service gives it this name.
+                    - --rdzv-endpoint=$(NVRX_JOBSET_NAME)-control-0-0.$(NVRX_JOBSET_NAME):29400
+                    - --rdzv-conf=join_timeout=600,store_connect_wait_seconds=300
+                    # Logs. With --ft-nvrx-logfile, every pod streams its logs over gRPC to the
+                    # rendezvous host, which is the only writer of these files.
+                    - --ft-per-cycle-applog-prefix=$(NVRX_LOG_DIR)/logs/$(NVRX_JOBSET_NAME).log
+                    - --ft-nvrx-logfile=$(NVRX_LOG_DIR)/logs/nvrx.log
+                    # One JSON file per restart cycle, written by the rendezvous host.
+                    - --ft-cycle-info-dir=$(NVRX_LOG_DIR)/cycle_infos
+                    # Progress tracker: stops the job (exit 93) if restarts make no progress.
+                    - --ft-checkpoint-iteration-file=$(NVRX_RUN_DIR)/checkpoints/latest_checkpointed_iteration.txt
+                    - /opt/nvrx/train_stub.py
+                  volumeMounts:
+                    - name: shared
+                      mountPath: /shared
+                  resources:
+                    limits:
+                      nvidia.com/gpu: "4"
+              volumes:
+                - name: shared
+                  persistentVolumeClaim:
+                    claimName: nvrx-shared
+    # Same template as control. Two more segments.
+    - name: seg
+      replicas: 2
+      template: *segment

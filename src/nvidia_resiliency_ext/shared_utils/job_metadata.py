@@ -25,5 +25,7 @@ def job_user_from_env() -> str | None:
 
 
 def job_id_from_env() -> str | None:
-    """Read job id from SLURM_ARRAY_JOB_ID or SLURM_JOB_ID env."""
-    return os.environ.get("SLURM_ARRAY_JOB_ID") or os.environ.get("SLURM_JOB_ID") or None
+    """Return the job id of the current cluster (Slurm job id, or JobSet UID on Kubernetes)."""
+    from nvidia_resiliency_ext.shared_utils.cluster import get_cluster
+
+    return get_cluster().job_id()

@@ -17,6 +17,7 @@ import tempfile
 import time
 from typing import Dict, List, Optional, Set
 
+from nvidia_resiliency_ext.shared_utils.cluster import DEFAULT_CLUSTER, set_cluster
 from nvidia_resiliency_ext.shared_utils.log_manager import LogConfig, setup_logger
 from nvidia_resiliency_ext.shared_utils.proto import nvrx_interface_pb2 as pb
 
@@ -460,6 +461,8 @@ class CycleAnalyzerProcess:
         cycle_log_prefix: Prefix of the per-cycle application logs, if any.
         address: gRPC listen address; by default a Unix domain socket private to this
             process (``unix:<tmpdir>/nvrx_cycle_analyzer_<pid>.sock``).
+        cluster: Cluster name (``--ft-cluster``). The process sets it up like the launcher.
+        cluster_options: Constructor options of that cluster (see ``cluster_setup``).
     """
 
     START_TIMEOUT = 120.0
@@ -473,6 +476,8 @@ class CycleAnalyzerProcess:
         cycle_info_job_id: Optional[str] = None,
         cycle_log_prefix: Optional[str] = None,
         address: Optional[str] = None,
+        cluster: str = DEFAULT_CLUSTER,
+        cluster_options: Optional[dict] = None,
     ):
         self.address = address or (
             f"unix:{tempfile.gettempdir()}/nvrx_cycle_analyzer_{os.getpid()}.sock"
@@ -482,6 +487,8 @@ class CycleAnalyzerProcess:
             cycle_info_job_id=cycle_info_job_id,
             cycle_log_prefix=cycle_log_prefix,
             address=self.address,
+            cluster=cluster,
+            cluster_options=cluster_options or {},
         )
         self.process: Optional[subprocess.Popen] = None
 
@@ -547,6 +554,7 @@ def main() -> None:
     args = read_child_args()
     if args is None:
         raise RuntimeError("The CycleAnalyzer must be started by ft_launcher")
+    set_cluster(getattr(args, "cluster", DEFAULT_CLUSTER), **getattr(args, "cluster_options", {}))
     _run_cycle_analyzer(
         args.cycle_info_dir, args.cycle_info_job_id, args.cycle_log_prefix, args.address
     )

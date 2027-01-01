@@ -12,6 +12,9 @@ across jobs.
 The [Slurm example](slurm/README.md) implements a singleton job-array chain
 with an optional scheduler-health producer.
 
+The [Kubernetes example](k8s/README.md) runs the same restart model as a JobSet,
+on a local kind cluster with fake GPUs.
+
 ## Recovery levels
 
 | Level | Mechanism | Requirements |
