@@ -1,0 +1,16 @@
+set(VCPKG_TARGET_ARCHITECTURE arm64)
+set(VCPKG_CRT_LINKAGE dynamic)
+set(VCPKG_LIBRARY_LINKAGE static)
+# The wheel links only the release libraries.
+set(VCPKG_BUILD_TYPE release)
+
+set(VCPKG_CMAKE_SYSTEM_NAME Linux)
+
+set(VCPKG_C_FLAGS "-mcpu=neoverse-v2")
+set(VCPKG_CXX_FLAGS "-mcpu=neoverse-v2")
+set(VCPKG_CMAKE_CONFIGURE_OPTIONS
+    "-DCMAKE_C_COMPILER=$ENV{VCPKG_C_COMPILER}"
+    "-DCMAKE_CXX_COMPILER=$ENV{VCPKG_CXX_COMPILER}"
+)
+set(ENV{CC} "$ENV{VCPKG_C_COMPILER}")
+set(ENV{CXX} "$ENV{VCPKG_CXX_COMPILER}")

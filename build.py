@@ -13,11 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import glob
 import os
+import shutil
 import subprocess
 import sys
-
-from pybind11.setup_helpers import Pybind11Extension, build_ext
 
 
 def _compile_protos(proto_dir, proto_filenames):
@@ -89,7 +89,121 @@ def _compile_protos(proto_dir, proto_filenames):
     return existing_protos
 
 
+_NATIVE_PACKAGE_DIR = os.path.join("src", "nvidia_resiliency_ext", "checkpointing", "native")
+
+
+def _env_flag(name, default):
+    return os.environ.get(name, default).strip().lower() not in ("0", "off", "false", "no", "")
+
+
+def _run_logged(command, log_path):
+    """Run a command, write its output to a log file and echo it, and fail with the log tail on error."""
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    tail = []
+    with open(log_path, "a", encoding="utf-8") as log:
+        log.write("+ " + " ".join(command) + "\n")
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+        )
+        for line in process.stdout:
+            log.write(line)
+            log.flush()
+            print(line, end="", flush=True)
+            tail.append(line)
+            del tail[:-60]
+        if process.wait() != 0:
+            raise RuntimeError(
+                f"Native checkpointing build failed ({command[0]} exit {process.returncode}); "
+                f"the full log is {log_path}. Last lines:\n" + "".join(tail)
+            )
+
+
+def _native_files():
+    """Return the built native extensions and whether the checkpoint server is present."""
+    package_dir = os.path.abspath(_NATIVE_PACKAGE_DIR)
+    extensions = glob.glob(os.path.join(package_dir, "checkpoint*.so"))
+    return extensions, os.path.exists(os.path.join(package_dir, "checkpoint_server"))
+
+
+def _compile_native():
+    """Compile the native checkpointing extension and checkpoint server into the Python package.
+
+    Needs Python 3.12 or newer, CMake 3.31 or newer, a C++26 compiler and the CUDA toolkit. Any failure
+    raises an error.
+    """
+    if sys.version_info < (3, 12):
+        raise RuntimeError("Native checkpointing needs Python 3.12 or newer")
+    if not os.path.exists("CMakeLists.txt"):
+        raise RuntimeError("Native checkpointing sources (CMakeLists.txt, csrc/, cmake/) are missing")
+
+    cmake = shutil.which("cmake")
+    if cmake is None:
+        raise RuntimeError("Native checkpointing needs CMake 3.31 or newer")
+
+    build_dir = os.path.join("build", "native")
+    package_dir = os.path.abspath(_NATIVE_PACKAGE_DIR)
+    configure = [
+        cmake,
+        "-S",
+        ".",
+        "-B",
+        build_dir,
+        "-DCMAKE_BUILD_TYPE=Release",
+        f"-DPython3_EXECUTABLE={sys.executable}",
+        f"-DNVRX_NATIVE_PKG_DIR={package_dir}",
+        "-DBUILD_TESTING=OFF",
+        "-DPHOENIX_BUILD_BENCHMARK=OFF",
+        "-DPHOENIX_BUILD_PYTHON_BINDINGS=ON",
+        f"-DPHOENIX_REQUIRE_CUDA={'ON' if _env_flag('NVRX_NATIVE_REQUIRE_CUDA', '1') else 'OFF'}",
+        f"-DNVRX_RELEASE_CPU_BASELINE={'ON' if _env_flag('NVRX_NATIVE_CPU_BASELINE', '1') else 'OFF'}",
+    ]
+    if shutil.which("ninja"):
+        configure[1:1] = ["-G", "Ninja"]
+    configure += os.environ.get("NVRX_NATIVE_CMAKE_ARGS", "").split()
+
+    log_path = os.path.join(build_dir, "build.log")
+    print(f"Native checkpointing: building, log in {log_path}", flush=True)
+    _run_logged(configure, log_path)
+    _run_logged(
+        [cmake, "--build", build_dir, "--target", "checkpoint", "checkpoint_server", "--parallel"],
+        log_path,
+    )
+
+    extensions, server = _native_files()
+    if not extensions or not server:
+        raise RuntimeError(f"Native checkpointing build did not produce its files in {package_dir}")
+
+
+def _prepare_native():
+    """Handle NVRX_BUILD_NATIVE: "0" (the default) packages no native code, "1" compiles it and
+    packages it, and "prebuilt" packages the files that an earlier build left in the package."""
+    mode = os.environ.get("NVRX_BUILD_NATIVE", "0").strip().lower()
+    extensions, server = _native_files()
+    if mode in ("0", "off", "false", "no", ""):
+        if extensions or server:
+            print(
+                "WARNING: built native checkpointing files are in the package and will be included "
+                "in the wheel; remove them with 'tools/build.sh clean' for a Python-only wheel"
+            )
+        print("Native checkpointing: not built (NVRX_BUILD_NATIVE=0)")
+    elif mode in ("1", "on", "true", "yes"):
+        _compile_native()
+    elif mode == "prebuilt":
+        if sys.version_info < (3, 12):
+            raise RuntimeError("Native checkpointing needs Python 3.12 or newer")
+        if not extensions or not server:
+            raise RuntimeError(
+                "NVRX_BUILD_NATIVE=prebuilt found no built native files in "
+                f"{_NATIVE_PACKAGE_DIR}; run 'tools/build.sh' first"
+            )
+        print("Native checkpointing: packaging the prebuilt files")
+    else:
+        raise RuntimeError(f"NVRX_BUILD_NATIVE must be 0, 1 or prebuilt, not {mode!r}")
+
+
 def build(setup_kwargs):
+    from pybind11.setup_helpers import Pybind11Extension, build_ext
+
     # Generate gRPC Python files from .proto files
     proto_dir = os.path.join("src", "nvidia_resiliency_ext", "shared_utils", "proto")
     proto_files = [
@@ -114,6 +228,8 @@ def build(setup_kwargs):
         print(f"\nERROR: Unexpected error during proto compilation: {e}")
         raise
 
+    _prepare_native()
+
     # Fast writer for checkpoint .metadata files. Needs only a C++ compiler. If it fails to compile, the
     # build continues and the checkpointing code falls back to its pure-Python writer.
     ext_modules = [
@@ -135,3 +251,10 @@ def build(setup_kwargs):
             "zip_safe": False,
         }
     )
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["native"]:
+        _compile_native()
+    else:
+        sys.exit("Usage: python build.py native")

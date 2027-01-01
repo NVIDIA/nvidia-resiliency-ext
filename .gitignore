@@ -14,3 +14,5 @@ ft_state.json
 src/nvidia_resiliency_ext/skills/nvrx-attr/scripts/user.env
 .venv/
 .hypothesis
+# Native checkpointing build output
+src/nvidia_resiliency_ext/checkpointing/native/checkpoint_server

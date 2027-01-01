@@ -19,6 +19,16 @@ packages = [
     { include = "nvidia_resiliency_ext", from = "src" },
 ]
 
+include = [
+    # Built by build.py when NVRX_BUILD_NATIVE is enabled (Python 3.12 and newer).
+    { path = "src/nvidia_resiliency_ext/checkpointing/native/checkpoint*.so", format = "wheel" },
+    { path = "src/nvidia_resiliency_ext/checkpointing/native/checkpoint_server", format = "wheel" },
+    # The sdist carries the sources of the native build.
+    { path = "CMakeLists.txt", format = "sdist" },
+    { path = "cmake/**/*", format = "sdist" },
+    { path = "csrc/**/*", format = "sdist" },
+]
+
 exclude = [
     "src/nvidia_resiliency_ext/attribution/legacy_logsage/**",
 ]
@@ -32,6 +42,7 @@ requires = [
     "poetry-core>=1.0.0",
     "poetry-dynamic-versioning[backend]>=1.0.0",
     "pybind11",
+    "nanobind",
     "setuptools",
     "wheel",
     "grpcio-tools>=1.76.0,<1.77.0"
@@ -118,7 +129,10 @@ extend_skip_glob = [
     "clean.py",
     "*_pb2.py",
     "*_pb2_grpc.py",
-    "*_pb2.pyi"
+    "*_pb2.pyi",
+    # Native checkpointing is not formatted with the NVRx isort configuration
+    "src/nvidia_resiliency_ext/checkpointing/native/*",
+    "tests/checkpointing_native/*",
 ]
 
 [tool.black]
@@ -138,6 +152,9 @@ force-exclude = '''
   | ^\/build.py\/
   | ^\/clean.py\/
   | src/.*/proto/.*_pb2(_grpc)?\.py
+  # Native checkpointing is not formatted with the NVRx black configuration
+  | ^/src/nvidia_resiliency_ext/checkpointing/native/
+  | ^/tests/checkpointing_native/
 )
 '''
 
@@ -147,6 +164,9 @@ extend-exclude = [
     "build.py",
     "clean.py",
     "**/proto/*_pb2*.py",
+    # Native checkpointing is not linted with the NVRx ruff configuration
+    "src/nvidia_resiliency_ext/checkpointing/native",
+    "tests/checkpointing_native",
 ]
 
 [tool.ruff.lint]
@@ -167,6 +187,7 @@ ignore_missing_imports = true
 timeout = 120
 timeout_method = "thread"
 markers = [
+    "integration: needs the checkpoint server and its IPC; set MEGATRON_NATIVE_RUN_SERVER_TESTS=1",
     "distributed: needs a torch.distributed process group; run it under torchrun",
     "min_world_size(n): distributed test that needs at least n ranks",
     "max_world_size(n): distributed test that needs at most n ranks",
